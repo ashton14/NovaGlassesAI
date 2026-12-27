@@ -303,6 +303,52 @@ struct NovaPipelineTests {
         model.speech.stop()
     }
 
+    @Test("Glasses camera: a fresh live frame is sent instead of taking a photo")
+    func liveFrameIsUsed() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let model = try makeModel()
+        model.photoSource = .glassesCamera
+        defer { model.photoSource = .latestPhoto }
+        let glassesFrame = try #require(UIImage(data: Fixtures.photo(width: 720, height: 1280)))
+        let frame = try #require(await LiveFrameEncoder.jpeg(from: glassesFrame))
+        model.liveFrameProvider = { frame }
+        model.latestPhotoProvider = { Issue.record("photo flow should not run"); return Fixtures.photo() }
+
+        await model.ask("how far away is that ladder")
+
+        let result = try #require(model.lastResult)
+        #expect(model.errorMessage == nil)
+        #expect(StubServer.requestCount == 1)
+        #expect(result.image.map { max($0.size.width, $0.size.height) } == 1280)
+        #expect(result.elapsed != nil)
+        model.speech.stop()
+    }
+
+    @Test("Glasses camera: no fresh frame falls back to the photo flow")
+    func noLiveFrameFallsBack() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let model = try makeModel()
+        model.photoSource = .glassesCamera
+        defer { model.photoSource = .latestPhoto }
+        model.liveFrameProvider = { nil }
+
+        await model.ask("how far away is that ladder")
+
+        // The photo flow ran: with no glasses in tests it reports "not connected"
+        // and never reaches the server.
+        #expect(StubServer.requestCount == 0)
+        #expect(model.errorMessage == GlassesError.notRegistered.errorDescription)
+        model.speech.stop()
+    }
+
+    @Test("Live frames are shrunk to 1280 px on the long side")
+    func liveFrameEncoderResizes() async throws {
+        let big = try #require(UIImage(data: Fixtures.photo()))
+        let data = try #require(await LiveFrameEncoder.jpeg(from: big))
+        let encoded = try #require(UIImage(data: data))
+        #expect(max(encoded.size.width, encoded.size.height) == 1280)
+    }
+
     @Test("Slow (cold-start) server shows “Waking up the server…”")
     func wakingServerNotice() async throws {
         StubServer.reset(.init(json: Fixtures.ladderJSON, delay: .seconds(2)))

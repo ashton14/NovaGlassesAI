@@ -50,6 +50,9 @@ nonisolated final class FrameTap: Sendable {
         var waiter: (id: UInt64, continuation: CheckedContinuation<UIImage?, Never>)?
         var nextID: UInt64 = 0
         var handler: VideoFrameHandler?
+        /// Live mode: decode every frame and keep only the newest one.
+        var keepsLatest = false
+        var latest: (image: UIImage, at: ContinuousClock.Instant)?
     }
 
     private let state = Mutex(State())
@@ -62,7 +65,7 @@ nonisolated final class FrameTap: Sendable {
 
     /// Called on the SDK's frame thread.
     func deliver(_ frame: VideoFrame) {
-        let wantsFrame = state.withLock { $0.waiter != nil || $0.handler != nil }
+        let wantsFrame = state.withLock { $0.keepsLatest || $0.waiter != nil || $0.handler != nil }
         guard wantsFrame else { return }
 
         // Compressed frames can't be decoded until a keyframe arrives; keep the
@@ -71,16 +74,35 @@ nonisolated final class FrameTap: Sendable {
 
         let (waiter, handler) = state.withLock { state in
             defer { state.waiter = nil }
+            if state.keepsLatest { state.latest = (image, .now) }
             return (state.waiter?.continuation, state.handler)
         }
         waiter?.resume(returning: image)
         handler?(image)
     }
 
+    /// Turns live mode on/off. Off also forgets the stored frame.
+    func setKeepsLatest(_ on: Bool) {
+        state.withLock { state in
+            if on != state.keepsLatest, state.handler == nil { decoder.reset() }
+            state.keepsLatest = on
+            if !on { state.latest = nil }
+        }
+    }
+
+    /// The newest live frame, if it's no older than `maxAge`.
+    func latestFrame(maxAge: Duration) -> UIImage? {
+        state.withLock { state in
+            guard let latest = state.latest, ContinuousClock.now - latest.at <= maxAge else { return nil }
+            return latest.image
+        }
+    }
+
     /// Waits for the next decodable frame, or returns `nil` after `timeout`.
     func nextFrame(timeout: Duration) async -> UIImage? {
-        // Start from a clean decoder so stale reference frames can't corrupt output.
-        if state.withLock({ $0.handler == nil }) { decoder.reset() }
+        // Start from a clean decoder so stale reference frames can't corrupt output
+        // (unless frames are already flowing continuously).
+        if state.withLock({ $0.handler == nil && !$0.keepsLatest }) { decoder.reset() }
         return await withCheckedContinuation { continuation in
             let (id, previous) = state.withLock { state in
                 state.nextID += 1
@@ -132,6 +154,21 @@ final class GlassesManager {
     /// Photo-only camera mode (no video): `.started` means stills can be captured.
     private(set) var photoState: PhotoState = .stopped
     private(set) var isCapturing = false
+    /// True while the live camera stream is delivering frames.
+    private(set) var isLiveStreaming = false
+
+    /// Set by `NovaModel`. When on, the camera keeps a low-rate live stream running
+    /// so a question can use what the glasses see right now (no photo round-trip).
+    /// Needs a paid Apple developer team (Hotspot Configuration); on a free team the
+    /// stream just fails quietly and Nova uses the normal photo flow.
+    var liveStreamEnabled = false {
+        didSet {
+            guard liveStreamEnabled != oldValue else { return }
+            if liveStreamEnabled { startLiveStream() } else { stopLiveStream() }
+        }
+    }
+    /// Called each time the live stream starts delivering frames (used to warm the server).
+    @ObservationIgnored var onLiveStreamStarted: (() -> Void)?
     /// What the SDK currently sees for each linked pair of glasses (for troubleshooting).
     private(set) var deviceDiagnostics: String?
     var lastError: String?
@@ -173,6 +210,15 @@ final class GlassesManager {
     @ObservationIgnored private var camera: MWDATCamera.Camera?
     /// Whether the video-frame fallback's stream listeners are attached to `camera`.
     @ObservationIgnored private var videoTapAttached = false
+    /// The live stream should be running (see `liveStreamEnabled`).
+    @ObservationIgnored private var liveStreamWanted = false
+    @ObservationIgnored private var liveIdleTask: Task<Void, Never>?
+
+    /// Lowest preset that's at least 720p (720x1280), at a low frame rate.
+    /// HEVC keeps flowing while the app is in the background; `FrameTap` decodes it.
+    static let streamConfiguration = StreamConfiguration(videoCodec: .hvc1, resolution: .high, frameRate: 7)
+    /// The live stream stops after this long without a question.
+    static let liveIdleTimeout: Duration = .seconds(60)
 
     // Dropping a token cancels its listener; `clear()` on these bags tears listeners down.
     @ObservationIgnored private let sessionTokens = ListenerTokenBag()
@@ -225,6 +271,7 @@ final class GlassesManager {
 
     isolated deinit {
         observerTasks.forEach { $0.cancel() }
+        liveIdleTask?.cancel()
         voiceInvocations?.stop()
         launchContinuation.finish()
         failPendingPhoto(GlassesError.cameraNotReady)
@@ -297,12 +344,11 @@ final class GlassesManager {
 
     /// Briefly starts the camera's video stream, takes one decoded frame as JPEG, then stops it.
     private func grabVideoFrame(from camera: MWDATCamera.Camera) async throws -> Data {
-        if !videoTapAttached {
-            Self.observe(stream: camera.stream, owner: self, frameTap: frameTap, tokens: streamTokens)
-            videoTapAttached = true
-        }
-        camera.stream.start()
-        defer { camera.stream.stop() }
+        attachVideoTapIfNeeded(to: camera)
+        // If the live stream is already running, just borrow its next frame.
+        let ownsStream = !liveStreamWanted
+        if ownsStream { camera.stream.start() }
+        defer { if ownsStream, !liveStreamWanted { camera.stream.stop() } }
         guard
             let frame = await frameTap.nextFrame(timeout: .seconds(8)),
             let jpeg = frame.jpegData(compressionQuality: 0.9)
@@ -312,6 +358,60 @@ final class GlassesManager {
         }
         print("Nova: used a video frame from the glasses")
         return jpeg
+    }
+
+    private func attachVideoTapIfNeeded(to camera: MWDATCamera.Camera) {
+        guard !videoTapAttached else { return }
+        Self.observe(stream: camera.stream, owner: self, frameTap: frameTap, tokens: streamTokens)
+        videoTapAttached = true
+    }
+
+    // MARK: Live camera stream
+
+    /// Starts (or keeps alive) the live stream. Call on glasses connect, when the
+    /// wake word is heard, or from a button. Safe to call repeatedly.
+    func startLiveStream() {
+        guard liveStreamEnabled else { return }
+        keepLiveStreamAlive()
+        // No camera yet: it starts automatically once the camera is ready.
+        guard let camera, isCameraReady else { return }
+        attachVideoTapIfNeeded(to: camera)
+        liveStreamWanted = true
+        frameTap.setKeepsLatest(true)
+        guard streamState == .stopped || streamState == .stopping else { return }
+        print("Nova: starting live camera (720x1280, 7 fps)")
+        camera.stream.start()
+    }
+
+    func stopLiveStream() {
+        liveIdleTask?.cancel()
+        liveIdleTask = nil
+        guard liveStreamWanted else { return }
+        print("Nova: stopping live camera")
+        liveStreamWanted = false
+        isLiveStreaming = false
+        frameTap.setKeepsLatest(false)
+        // A frame fallback in progress stops the stream itself when it's done.
+        if !isCapturing { camera?.stream.stop() }
+    }
+
+    /// Restarts the idle countdown. Called on every question.
+    func keepLiveStreamAlive() {
+        liveIdleTask?.cancel()
+        guard liveStreamEnabled else { return }
+        liveIdleTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.liveIdleTimeout)
+            guard !Task.isCancelled else { return }
+            print("Nova: no questions for a minute")
+            self?.stopLiveStream()
+        }
+    }
+
+    /// The newest live frame as an upload-ready JPEG, or `nil` if there's no frame
+    /// younger than `maxAge` (then the caller falls back to taking a photo).
+    func liveFrameJPEG(maxAge: Duration = .seconds(1)) async -> Data? {
+        guard liveStreamWanted, let image = frameTap.latestFrame(maxAge: maxAge) else { return nil }
+        return await LiveFrameEncoder.jpeg(from: image)
     }
 
     /// Starts the session/camera if needed and waits until stills can be captured.
@@ -515,7 +615,7 @@ final class GlassesManager {
         // Photo-only mode: Nova only needs stills, so the video stream is never
         // started — just the camera's standalone photo capture.
         do {
-            guard let newCamera = try session.addCamera() else {
+            guard let newCamera = try session.addCamera(config: Self.streamConfiguration) else {
                 throw GlassesError.cameraUnavailable
             }
             camera = newCamera
@@ -532,6 +632,7 @@ final class GlassesManager {
         print("Nova: photo state \(state)")
         photoState = state
         if state == .stopped { teardownCamera() }
+        if state == .started, liveStreamEnabled { startLiveStream() }
     }
 
     fileprivate func handlePhotoError(_ error: PhotoError) {
@@ -544,9 +645,23 @@ final class GlassesManager {
         // The stream only runs briefly for the frame fallback; stopping it must
         // not tear down the camera (photo capture still uses it).
         streamState = state
+        guard liveStreamWanted else { return }
+        let streaming = state == .streaming
+        if streaming, !isLiveStreaming {
+            print("Nova: live camera streaming")
+            onLiveStreamStarted?()
+        }
+        isLiveStreaming = streaming
     }
 
     fileprivate func handleStreamError(_ error: StreamError) {
+        // A live-stream failure with no capture waiting isn't worth an error banner:
+        // questions simply fall back to the photo flow.
+        if liveStreamWanted, pendingPhoto == nil, !isCapturing, error != .localNetworkPermissionDenied {
+            print("Nova: live camera error: \(error)")
+            isLiveStreaming = false
+            return
+        }
         if error == .localNetworkPermissionDenied {
             report(GlassesError.localNetworkDenied)
         } else {
@@ -563,6 +678,9 @@ final class GlassesManager {
         camera?.stop() // idempotent; detaches so a later addCamera() works
         camera = nil
         videoTapAttached = false
+        liveStreamWanted = false
+        isLiveStreaming = false
+        frameTap.setKeepsLatest(false)
         streamState = .stopped
         photoState = .stopped
     }
@@ -687,5 +805,30 @@ final class GlassesManager {
         stream.videoFramePublisher.listen { frame in
             frameTap.deliver(frame)
         }.store(in: tokens)
+    }
+}
+
+
+// MARK: - Live frame encoding
+
+/// Turns a live frame into the upload format: JPEG at 0.8, long side ≤ 1280 px.
+nonisolated enum LiveFrameEncoder {
+    static let maxLongEdge: CGFloat = 1280
+    static let quality: CGFloat = 0.8
+
+    @concurrent static func jpeg(from image: UIImage) async -> Data? {
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longEdge = max(pixelWidth, pixelHeight)
+        guard longEdge > 0 else { return nil }
+        guard longEdge > maxLongEdge else { return image.jpegData(compressionQuality: quality) }
+
+        let ratio = maxLongEdge / longEdge
+        let target = CGSize(width: (pixelWidth * ratio).rounded(), height: (pixelHeight * ratio).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).jpegData(withCompressionQuality: quality) { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
     }
 }

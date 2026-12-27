@@ -30,6 +30,8 @@ final class WakeWordListener {
 
     /// Called with each question spoken after "Nova". Call `resume()` when done answering.
     @ObservationIgnored var onQuestion: ((String) -> Void)?
+    /// Called the moment "Nova" is heard (before the question is finished).
+    @ObservationIgnored var onWakeHeard: (() -> Void)?
 
     /// How long a pause ends the question.
     private let endOfQuestionSilence: Duration = .milliseconds(1300)
@@ -167,6 +169,7 @@ final class WakeWordListener {
                     commandChangedAt = .now
                     wordsThroughWake = Self.wordCount(text) - Self.wordCount(found)
                     playChime()
+                    onWakeHeard?()
                     command = found
                 }
             } else if capturingFreshQuestion {

@@ -14,6 +14,8 @@ struct NovaResult: Identifiable {
     let date: Date
     /// Answered by the practice model (made-up numbers), not the real one.
     let isPractice: Bool
+    /// Question → answer ready (just before speaking).
+    var elapsed: Duration?
 }
 
 /// Nova's brain: wires "Hey Meta, open Nova" → "Yes?" → listen → photo →
@@ -50,7 +52,10 @@ final class NovaModel {
     }
 
     var photoSource: PhotoSource = PhotoSource(rawValue: UserDefaults.standard.string(forKey: Keys.photoSource) ?? "") ?? .latestPhoto {
-        didSet { UserDefaults.standard.set(photoSource.rawValue, forKey: Keys.photoSource) }
+        didSet {
+            UserDefaults.standard.set(photoSource.rawValue, forKey: Keys.photoSource)
+            glasses.liveStreamEnabled = photoSource == .glassesCamera
+        }
     }
 
     var serverURL: String = NovaModel.storedServerURL() {
@@ -87,6 +92,10 @@ final class NovaModel {
         try await PhotoLibrarySource.latestPhoto()
     }
     /// How long a request runs before Nova announces the server is waking up.
+    /// Supplies a fresh live glasses frame, or `nil` to use the photo flow.
+    @ObservationIgnored lazy var liveFrameProvider: () async -> Data? = { [weak self] in
+        await self?.glasses.liveFrameJPEG(maxAge: .seconds(1))
+    }
     @ObservationIgnored var wakeNoticeDelay: Duration = .seconds(3)
     @ObservationIgnored private var lastWarmUp: ContinuousClock.Instant?
 
@@ -98,6 +107,11 @@ final class NovaModel {
         wakeWord.onQuestion = { [weak self] question in
             Task { await self?.handleWakeQuestion(question) }
         }
+        // Live camera: start when the glasses connect (via the camera), when "Nova"
+        // is heard, or on any question; warm the server whenever it starts.
+        glasses.liveStreamEnabled = photoSource == .glassesCamera
+        glasses.onLiveStreamStarted = { [weak self] in self?.warmUpServer() }
+        wakeWord.onWakeHeard = { [weak self] in self?.glasses.startLiveStream() }
 
         // React to every "Hey Meta, open Nova".
         launchTask = Task { [weak self, launches = glasses.launchRequests] in
@@ -122,6 +136,7 @@ final class NovaModel {
             if dictation.isListening { dictation.stop() }
             speech.stop()
             errorMessage = nil
+            glasses.startLiveStream()
             do {
                 try await wakeWord.start()
             } catch {
@@ -226,6 +241,9 @@ final class NovaModel {
             return
         }
         let intent = QueryIntent.parse(cleaned)
+        let askedAt = ContinuousClock.now
+        // Keeps the live camera running (or restarts it for next time).
+        glasses.startLiveStream()
         let isPracticeRun = analyzerOverride == nil && useMockServer
 
         let analyzer: any SpatialAnalyzing
@@ -240,8 +258,14 @@ final class NovaModel {
         defer { phase = .idle }
         do {
             let rawJPEG: Data
+            var maxLongEdge = isPracticeRun ? 1024 : NovaServerClient.maxImageLongEdge
             if let testPhotoData {
                 rawJPEG = testPhotoData
+            } else if photoSource == .glassesCamera, let frame = await liveFrameProvider() {
+                // What the glasses see right now (≤ 1 s old) — already 1280 px JPEG 0.8.
+                rawJPEG = frame
+                maxLongEdge = min(maxLongEdge, LiveFrameEncoder.maxLongEdge)
+                print("Nova: using live frame (\(frame.count / 1024) KB)")
             } else {
                 switch photoSource {
                 case .latestPhoto:
@@ -256,8 +280,9 @@ final class NovaModel {
             }
             let prepared = try await ImagePreparer.prepareForUpload(
                 rawJPEG,
-                maxLongEdge: isPracticeRun ? 1024 : NovaServerClient.maxImageLongEdge
+                maxLongEdge: maxLongEdge
             )
+            let imageReadyAt = ContinuousClock.now
 
             phase = .measuring
             // The server scales to zero; if it's slow, it's probably starting a GPU.
@@ -277,6 +302,7 @@ final class NovaModel {
                 imageHeight: prepared.height
             ))
 
+            let answeredAt = ContinuousClock.now
             let sentence = MeasurementSpeaker.sentence(for: answer, intent: intent, units: units)
             let result = NovaResult(
                 question: cleaned,
@@ -285,13 +311,15 @@ final class NovaModel {
                 spokenText: sentence,
                 image: UIImage(data: prepared.data),
                 date: .now,
-                isPractice: isPracticeRun
+                isPractice: isPracticeRun,
+                elapsed: .now - askedAt
             )
             lastResult = result
             history.insert(result, at: 0)
             if history.count > Self.historyLimit { history.removeLast(history.count - Self.historyLimit) }
 
             speech.speak(sentence)
+            print("Nova timing: image \(Self.seconds(imageReadyAt - askedAt)), server \(Self.seconds(answeredAt - imageReadyAt)), question → speaking \(Self.seconds(.now - askedAt))")
         } catch is CancellationError {
             // Nothing to report.
         } catch {
@@ -311,6 +339,10 @@ final class NovaModel {
                 speech.speak("Sorry, I couldn't measure that.")
             }
         }
+    }
+
+    private static func seconds(_ duration: Duration) -> String {
+        duration.formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 2)))
     }
 
     // MARK: Server warm-up

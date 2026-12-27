@@ -390,6 +390,12 @@ private struct ResultCard: View {
                         .accessibilityLabel("Practice model, made-up numbers")
                 }
                 Spacer()
+                if let elapsed = result.elapsed {
+                    Label(elapsed.formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1))), systemImage: "timer")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Answered in \(elapsed.formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1))))")
+                }
                 Text(result.date, style: .time)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
