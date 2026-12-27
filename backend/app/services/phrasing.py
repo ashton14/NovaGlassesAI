@@ -104,6 +104,12 @@ def format_dimensions(width_m: float, height_m: float, metric: bool = False) -> 
     )
 
 
+def _with_article(phrase: str) -> str:
+    if phrase.endswith("s") and not phrase.endswith("ss"):
+        return f"any {phrase}"
+    return f"{'an' if phrase[:1] in 'aeiou' else 'a'} {phrase}"
+
+
 @dataclass(frozen=True)
 class Phrasing:
     answer: str
@@ -118,9 +124,11 @@ def build_answer(
     dimensions_m: tuple[float, float] | None = None,
     prompt: str = "",
     mixed_depth: bool = False,
+    not_found: str | None = None,
 ) -> Phrasing:
+    missing = f"I couldn't find {_with_article(not_found)}." if not_found else ""
     if distance_m is None:
-        msg = "I couldn't get a reliable distance there."
+        msg = (missing + " " if missing else "") + "I couldn't get a reliable distance there."
         return Phrasing(msg, msg)
 
     metric = wants_metric(prompt)
@@ -129,9 +137,15 @@ def build_answer(
     if target_kind == "detection" and label:
         text = f"The {label} is about {d.text} away."
         spoken = f"The {label} is about {d.spoken} away."
+    elif target_kind == "center_object":
+        text = f"The object in the center of your view is about {d.text} away."
+        spoken = f"That's about {d.spoken} away."
     elif target_kind == "roi":
         text = f"About {d.text} away in the area you selected."
         spoken = f"About {d.spoken} away in that area."
+    elif missing:
+        text = f"{missing} The center of your view is about {d.text} away."
+        spoken = f"{missing} The center of your view is about {d.spoken} away."
     else:
         text = f"About {d.text} away in the center of your view."
         spoken = f"About {d.spoken} away in the center."

@@ -133,3 +133,136 @@ def test_detector_plugin_is_used():
             assert "object mask" in body["confidence_note"]
     finally:
         DETECTORS.pop("fake", None)
+
+
+# --------------------------------------------------------------------------- detector + segmenter
+
+class BoxDetector:
+    """Finds a 'cat' box in the middle of the image; finds nothing for other queries."""
+
+    name = "boxdet"
+    model_id = "box-detector"
+
+    def __init__(self):
+        self.queries = []
+
+    def detect(self, image, query):
+        self.queries.append(query)
+        w, h = image.size
+        if "cat" not in query:
+            return []
+        return [
+            Detection("cat", 0.8, (w * 0.25, h * 0.25, w * 0.75, h * 0.75)),
+            Detection("cat", 0.7, (0, h * 0.4, w * 0.2, h * 0.6)),  # small cat at the far left
+        ]
+
+
+class SquareSegmenter:
+    """Returns a 100x100 px mask around the box center or point."""
+
+    name = "squareseg"
+    model_id = "square-seg"
+
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def segment(self, image, *, box=None, point=None):
+        if self.fail:
+            raise RuntimeError("boom")
+        w, h = image.size
+        cx, cy = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2) if box else point
+        mask = np.zeros((h, w), dtype=bool)
+        mask[int(cy) - 50 : int(cy) + 50, int(cx) - 50 : int(cx) + 50] = True
+        return mask
+
+
+import contextlib  # noqa: E402
+
+from app.models.registry import SEGMENTERS  # noqa: E402
+
+
+@contextlib.contextmanager
+def detection_client(seg_fail=False, segmenter=True):
+    det = BoxDetector()
+    DETECTORS["boxdet"] = lambda s: det
+    SEGMENTERS["squareseg"] = lambda s: SquareSegmenter(fail=seg_fail)
+    try:
+        s = Settings(
+            _env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=90.0,
+            detectors="boxdet", segmenter="squareseg" if segmenter else "",
+        )
+        with TestClient(create_app(s)) as c:
+            c.detector = det
+            yield c
+    finally:
+        DETECTORS.pop("boxdet", None)
+        SEGMENTERS.pop("squareseg", None)
+
+
+def _ask(c, prompt, **data):
+    r = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(), "image/jpeg")}, data={"prompt": prompt, **data})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_named_object_is_detected_then_segmented():
+    with detection_client() as c:
+        assert c.get("/health").json()["detectors_enabled"] == ["boxdet", "squareseg"]
+        body = _ask(c, "How big is the cat?")
+        assert c.detector.queries == ["cat"]
+        assert body["answer"].startswith("The cat is about 6.5 feet away.")
+        assert body["pipeline"]["detector_model"] == "box-detector + square-seg"
+        # 100 px mask at 2 m with focal 320 px (640 px wide, 90 deg) -> 0.625 m
+        assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
+        assert "object mask" in body["confidence_note"]
+
+
+def test_target_field_overrides_prompt():
+    with detection_client() as c:
+        body = _ask(c, "how far is the dog?", target="cat")
+        assert c.detector.queries == ["cat"]
+        assert body["answer"].startswith("The cat")
+
+
+def test_object_not_found_falls_back_to_center():
+    with detection_client() as c:
+        body = _ask(c, "How far is the giraffe?")
+        assert body["answer"] == "I couldn't find a giraffe. The center of your view is about 6.5 feet away."
+        assert body["estimated_dimensions_meters"] is None
+        assert body["pipeline"]["detector_model"] is None
+        assert "giraffe" in body["confidence_note"]
+
+
+def test_unnamed_object_uses_center_point_segmentation():
+    with detection_client() as c:
+        body = _ask(c, "how big is that?")
+        assert c.detector.queries == []  # nothing to search for
+        assert body["answer"].startswith("The object in the center of your view is about 6.5 feet away.")
+        assert body["spoken_answer"].startswith("That's about six and a half feet away.")
+        assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
+        assert body["pipeline"]["detector_model"] == "square-seg"
+
+
+def test_roi_is_refined_by_segmenter():
+    with detection_client() as c:
+        body = _ask(c, "how big is this", roi_json='{"x":0.25,"y":0.25,"w":0.5,"h":0.5}')
+        assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
+        assert "mask inside the selected box" in body["confidence_note"]
+
+
+def test_segmenter_failure_degrades_to_box():
+    with detection_client(seg_fail=True) as c:
+        body = _ask(c, "How big is the cat?")
+        assert body["pipeline"]["detector_model"] == "box-detector"
+        # box is half the image: 320 x 240 px at 2 m, focal 320 -> 2.0 x 1.5 m
+        assert body["estimated_dimensions_meters"] == {"width": 2.0, "height": 1.5}
+        assert "bounding box" in body["confidence_note"]
+
+
+def test_side_word_picks_leftmost_object():
+    with detection_client(segmenter=False) as c:
+        center = _ask(c, "How big is the cat?")
+        left = _ask(c, "How big is the cat on the left?")
+        assert center["estimated_dimensions_meters"] == {"width": 2.0, "height": 1.5}
+        # left cat box: 128 x 96 px at 2 m, focal 320 -> 0.8 x 0.6 m
+        assert left["estimated_dimensions_meters"] == {"width": 0.8, "height": 0.6}

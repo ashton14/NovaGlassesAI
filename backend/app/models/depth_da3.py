@@ -10,24 +10,13 @@ import numpy as np
 from PIL import Image
 
 from app.models.base import DepthResult
+from app.models.device import resolve_device
 
 log = logging.getLogger(__name__)
 
 # DA3METRIC outputs a canonical depth; meters = focal_px * output / CANONICAL_FOCAL,
 # with focal_px measured at the resolution the network processed.
 CANONICAL_FOCAL = 300.0
-
-
-def resolve_device(requested: str) -> str:
-    import torch
-
-    if requested and requested != "auto":
-        return requested
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
 
 
 class DA3DepthEstimator:

@@ -29,12 +29,16 @@ image = (
     .pip_install_from_requirements("requirements.txt")
     .pip_install("depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3")
     .pip_install("addict")  # imported by depth_anything_3 but not declared in its dependencies
+    # Grounding DINO + SAM 2. Torch is repeated so pip cannot silently upgrade it.
+    .pip_install("transformers>=4.56,<5", "accelerate", "torch==2.5.1", "torchvision==0.20.1")
     .env(
         {
             "HF_HOME": f"{CACHE_DIR}/huggingface",
             "TORCH_HOME": f"{CACHE_DIR}/torch",
             "NOVA_DEPTH_BACKEND": "da3",
             "NOVA_DEVICE": "cuda",
+            "NOVA_DETECTORS": "grounding_dino",
+            "NOVA_SEGMENTER": "sam2",
             "NOVA_FAIL_ON_MODEL_ERROR": "true",  # fail loudly instead of serving 503s from a broken container
         }
     )
@@ -65,13 +69,14 @@ def fastapi_app():
 
 @app.function(image=image, gpu=GPU, volumes={CACHE_DIR: model_cache}, timeout=1800)
 def download_model():
-    """Load the model once so its weights land in the volume (makes the first real cold start faster)."""
+    """Load every model once so their weights land in the volume (makes the first real cold start faster)."""
     from app.config import Settings
-    from app.models.registry import build_depth
+    from app.models.registry import build_depth, build_detectors, build_segmenter
 
-    depth = build_depth(Settings(_env_file=None))
+    settings = Settings(_env_file=None)
+    depth, detectors, segmenter = build_depth(settings), build_detectors(settings), build_segmenter(settings)
     model_cache.commit()
-    print(f"Cached {depth.model_id} on {depth.device}")
+    print(f"Cached {depth.model_id}, {[d.model_id for d in detectors]}, {segmenter and segmenter.model_id}")
 
 
 SAMPLE_IMAGE_URL = "http://images.cocodataset.org/val2017/000000039769.jpg"  # two cats on a couch
@@ -85,30 +90,44 @@ def selftest(image_url: str = SAMPLE_IMAGE_URL, fov_deg: float = 60.0):
     import time
     import urllib.request
 
-    import numpy as np
     from PIL import Image
 
     from app.config import Settings
-    from app.models.registry import build_depth
+    from app.models.registry import build_depth, build_detectors, build_segmenter
     from app.services.pipeline import AnalysisPipeline
 
     settings = Settings(_env_file=None)
     t0 = time.perf_counter()
-    depth = build_depth(settings)
+    depth, detectors, segmenter = build_depth(settings), build_detectors(settings), build_segmenter(settings)
     model_cache.commit()
-    print(f"model {depth.model_id} loaded on {depth.device} in {time.perf_counter() - t0:.1f}s", flush=True)
+    print(f"models loaded on {depth.device} in {time.perf_counter() - t0:.1f}s", flush=True)
 
     img = Image.open(io.BytesIO(urllib.request.urlopen(image_url, timeout=30).read())).convert("RGB")
-    pipeline = AnalysisPipeline(depth, [], settings)
-    for label, roi in (("center", None), ("left cat", {"x": 0.0, "y": 0.1, "w": 0.5, "h": 0.8})):
+    pipeline = AnalysisPipeline(depth, detectors, settings, segmenter)
+    questions = [
+        "How far is that?",
+        "How big is that?",
+        "How far is the cat on the left?",
+        "How big is the remote?",
+        "How far away is the couch?",
+        "How far is the cat on the right?",
+        "How far is the giraffe?",
+        "How far is the red chair?",
+    ]
+    for question in questions:
         for run in ("cold", "warm"):
-            result = pipeline.run(img, "How far away is that?", fov_deg, roi)
-            print(f"[{label} / {run}] {json.dumps(result.model_dump())}", flush=True)
+            r = pipeline.run(img, question, fov_deg)
+            if run == "warm":
+                print(f"[{question}] {json.dumps(r.model_dump())}", flush=True)
 
-    from app.services.geometry import focal_from_hfov
-
-    d = depth.predict(img, focal_from_hfov(img.width, fov_deg)).depth_m
-    print(f"depth map {d.shape} min={np.nanmin(d):.2f} median={np.nanmedian(d):.2f} max={np.nanmax(d):.2f} m")
+    # Raw detector scores (with a low threshold) for objects that are / aren't in the photo,
+    # to help choose NOVA_DETECTOR_MIN_SCORE.
+    for det in detectors:
+        saved, det.box_threshold = det.box_threshold, 0.1
+        for query in ("cat", "remote", "couch", "blanket", "giraffe", "dog", "laptop", "bicycle", "red chair"):
+            found = sorted(((round(d.score, 2), d.label) for d in det.detect(img, query)), reverse=True)[:4]
+            print(f"[scores] {query!r}: {found}", flush=True)
+        det.box_threshold = saved
 
 
 @app.function(image=image, timeout=600)

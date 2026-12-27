@@ -6,13 +6,15 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from app.config import Settings
-from app.models.base import DepthEstimator, Detector
+from app.models.base import DepthEstimator, Detector, Segmenter
 
 DepthFactory = Callable[[Settings], DepthEstimator]
 DetectorFactory = Callable[[Settings], Detector]
+SegmenterFactory = Callable[[Settings], Segmenter]
 
 DEPTH_BACKENDS: dict[str, DepthFactory] = {}
 DETECTORS: dict[str, DetectorFactory] = {}
+SEGMENTERS: dict[str, SegmenterFactory] = {}
 
 
 def register_depth(name: str) -> Callable[[DepthFactory], DepthFactory]:
@@ -26,6 +28,14 @@ def register_depth(name: str) -> Callable[[DepthFactory], DepthFactory]:
 def register_detector(name: str) -> Callable[[DetectorFactory], DetectorFactory]:
     def deco(factory: DetectorFactory) -> DetectorFactory:
         DETECTORS[name] = factory
+        return factory
+
+    return deco
+
+
+def register_segmenter(name: str) -> Callable[[SegmenterFactory], SegmenterFactory]:
+    def deco(factory: SegmenterFactory) -> SegmenterFactory:
+        SEGMENTERS[name] = factory
         return factory
 
     return deco
@@ -48,11 +58,18 @@ def _mock(settings: Settings) -> DepthEstimator:
     return MockDepthEstimator(settings.mock_distance_m)
 
 
-# Example for later:
-# @register_detector("grounding_dino")
-# def _gdino(settings: Settings) -> Detector:
-#     from app.models.detector_gdino import GroundingDinoDetector
-#     return GroundingDinoDetector(device=settings.device)
+@register_detector("grounding_dino")
+def _gdino(settings: Settings) -> Detector:
+    from app.models.detector_gdino import GroundingDinoDetector
+
+    return GroundingDinoDetector(settings.detector_model_id, settings.device, settings.detector_min_score)
+
+
+@register_segmenter("sam2")
+def _sam2(settings: Settings) -> Segmenter:
+    from app.models.segmenter_sam2 import Sam2Segmenter
+
+    return Sam2Segmenter(settings.segmenter_model_id, settings.device)
 
 
 def build_depth(settings: Settings) -> DepthEstimator:
@@ -70,3 +87,13 @@ def build_detectors(settings: Settings) -> list[Detector]:
     if unknown:
         raise ValueError(f"Unknown detector(s) {unknown}; available: {sorted(DETECTORS)}")
     return [DETECTORS[n](settings) for n in settings.detector_names]
+
+
+def build_segmenter(settings: Settings) -> Segmenter | None:
+    if not settings.segmenter:
+        return None
+    try:
+        factory = SEGMENTERS[settings.segmenter]
+    except KeyError:
+        raise ValueError(f"Unknown segmenter {settings.segmenter!r}; available: {sorted(SEGMENTERS)}") from None
+    return factory(settings)

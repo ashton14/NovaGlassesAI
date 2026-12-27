@@ -76,6 +76,7 @@ If the model fails to load, `status` is `"degraded"` and an `error` field is add
 | `prompt`   | string | Optional. Mentioning meters or centimeters switches the answer to metric units. With a detector enabled, words in the prompt select the object. |
 | `fov_deg`  | float  | Optional horizontal field of view. Defaults to `NOVA_DEFAULT_HFOV_DEG`. An empty string is treated as not sent. |
 | `roi_json` | string | Optional `{"x":..,"y":..,"w":..,"h":..}` with a top-left origin. Values are normalized 0–1, or pixels if any value is above 1 or `"units":"px"` is given. |
+| `target`   | string | Optional object to measure, e.g. `red chair`. Without it, the object is taken from the prompt. |
 
 ```bash
 curl -F image=@photo.jpg -F prompt="How far is that?" http://localhost:8000/analyze
@@ -131,13 +132,32 @@ app/
   services/          imaging, geometry, pipeline, phrasing
 ```
 
+## Object detection
+
+The Modal deployment turns on two extra models (`NOVA_DETECTORS=grounding_dino`, `NOVA_SEGMENTER=sam2`):
+
+- **Grounding DINO** (`IDEA-Research/grounding-dino-base`) finds objects from a text description.
+- **SAM 2** (`facebook/sam2.1-hiera-small`) outlines the found object, so distance and size come from the object's own pixels, not the background behind it.
+
+What gets measured, in order:
+1. **An ROI from the app**, tightened to the object inside it by SAM 2.
+2. **An object named in the question** ("how far is the red chair?" → `red chair`), or the `target` field. "On the left/right/top/bottom" picks among several matches; otherwise the match nearest the center wins.
+3. **No object named** ("how big is that?"): SAM 2 outlines whatever is at the center of the view.
+4. **The plain center box**, if none of the above applies.
+
+If the named object isn't found, the answer says so ("I couldn't find a giraffe.") and gives the distance to the center instead.
+
+To stop look-alikes answering to the name (a cat matched as "giraffe"), the detector is also asked about 30 common objects alongside the requested one, and only matches labelled as the requested object are kept. Similar objects can still match: "red chair" matches a red couch.
+
+Detection adds about 0.3 s per question on the GPU, and cold starts take about 25 s. Tune with `NOVA_DETECTOR_MIN_SCORE` (default 0.3). `modal run modal_app.py::selftest` prints the detector's scores for objects that are and aren't in a sample photo.
+
 ## Adding a detector or segmenter
 1. Implement the `Detector` protocol from `app/models/base.py`:
    ```python
    class GroundingDinoDetector:
        name = "grounding_dino"
        model_id = "IDEA-Research/grounding-dino-base"
-       def detect(self, image, prompt) -> list[Detection]:
+       def detect(self, image, query) -> list[Detection]:  # query = object phrase, e.g. "red chair"
            ...  # return Detection(label, score, (x0, y0, x1, y1), mask_or_None)
    ```
 2. Register it in `app/models/registry.py`:
@@ -149,9 +169,4 @@ app/
    ```
 3. Set `NOVA_DETECTORS=grounding_dino`.
 
-When there is no ROI, the pipeline asks the detectors for candidates. It picks the best one, ranked by:
-- a label that matches words in the prompt
-- a box that contains the image center
-- the detection score
-
-The pipeline then measures the distance on that detection's mask (or box) and reports its size. It also fills in `pipeline.detector_model`, and the answer becomes "The mug is about…". A swap of the depth model works the same way through `register_depth`.
+Segmenters follow the same pattern: implement `Segmenter` (`segment(image, box=..., point=...)` → mask), register with `@register_segmenter`, and set `NOVA_SEGMENTER`. A swap of the depth model works the same way through `register_depth`.

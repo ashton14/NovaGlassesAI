@@ -20,9 +20,15 @@ class Settings(BaseSettings):
     process_res: int = Field(504, description="Resolution DA3 processes the image at.")
     mock_distance_m: float = Field(2.0, description="Constant depth returned by the mock backend.")
 
-    # --- Detectors / segmenters (optional, comma separated registry keys) ---
-    detectors: str = ""
+    # --- Detectors / segmenters (optional registry keys) -------------------
+    detectors: str = Field("", description="Comma-separated detector keys, e.g. 'grounding_dino'.")
+    detector_model_id: str = "IDEA-Research/grounding-dino-base"
     detector_min_score: float = 0.3
+    segmenter: str = Field("", description="Segmenter key, e.g. 'sam2'. Refines boxes into object masks.")
+    segmenter_model_id: str = "facebook/sam2.1-hiera-small"
+    max_center_mask_fraction: float = Field(
+        0.5, description="A center-point mask larger than this share of the image is treated as background."
+    )
 
     # --- Geometry ----------------------------------------------------------
     default_hfov_deg: float = Field(

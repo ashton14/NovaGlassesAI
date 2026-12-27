@@ -44,6 +44,7 @@ class AnalyzeJSONRequest(BaseModel):
     image_base64: str
     prompt: str = DEFAULT_PROMPT
     fov_deg: float | None = None
+    target: str | None = Field(None, description="Object to measure, e.g. 'red chair'. Defaults to parsing the prompt.")
     roi: dict[str, Any] | None = Field(
         None, description='{"x":..,"y":..,"w":..,"h":..} normalized 0-1 (or pixels, or "units":"px").'
     )

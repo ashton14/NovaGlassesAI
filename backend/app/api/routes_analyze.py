@@ -46,6 +46,7 @@ async def analyze(
     prompt: str = Form(DEFAULT_PROMPT),
     fov_deg: str | None = Form(None, description="Horizontal field of view in degrees."),
     roi_json: str | None = Form(None, description='e.g. {"x":0.4,"y":0.4,"w":0.2,"h":0.2} (normalized).'),
+    target: str | None = Form(None, description="Object to measure, e.g. 'red chair'. Defaults to parsing the prompt."),
     pipeline: AnalysisPipeline = Depends(get_pipeline),
     settings: Settings = Depends(get_app_settings),
 ) -> AnalyzeResponse:
@@ -53,7 +54,7 @@ async def analyze(
     roi = load_roi_json(roi_json)
     data = await _read_limited(image, settings.max_upload_bytes)
     img = await run_in_threadpool(decode_image, data, settings.max_upload_bytes)
-    return await run_in_threadpool(pipeline.run, img, prompt, fov, roi)
+    return await run_in_threadpool(pipeline.run, img, prompt, fov, roi, target)
 
 
 @router.post("/analyze/json", response_model=AnalyzeResponse)
@@ -64,4 +65,4 @@ async def analyze_json(
 ) -> AnalyzeResponse:
     """Same as /analyze but with a base64 image in a JSON body; handy for curl, Postman and tests."""
     img = await run_in_threadpool(decode_base64_image, body.image_base64, settings.max_upload_bytes)
-    return await run_in_threadpool(pipeline.run, img, body.prompt, body.fov_deg, body.roi)
+    return await run_in_threadpool(pipeline.run, img, body.prompt, body.fov_deg, body.roi, body.target)

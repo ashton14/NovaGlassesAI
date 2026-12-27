@@ -35,9 +35,25 @@ class Detection:
 
 @runtime_checkable
 class Detector(Protocol):
-    """Object detector or segmenter. ``prompt`` lets open-vocabulary models focus on what the user asked."""
+    """Open-vocabulary object detector. ``query`` is the object phrase, e.g. "red chair"."""
 
     name: str
     model_id: str
 
-    def detect(self, image: Image.Image, prompt: str) -> list[Detection]: ...
+    def detect(self, image: Image.Image, query: str) -> list[Detection]: ...
+
+
+@runtime_checkable
+class Segmenter(Protocol):
+    """Promptable segmenter: returns an (H, W) bool mask for the object at ``box`` or ``point``, or None."""
+
+    name: str
+    model_id: str
+
+    def segment(
+        self,
+        image: Image.Image,
+        *,
+        box: tuple[float, float, float, float] | None = None,
+        point: tuple[float, float] | None = None,
+    ) -> np.ndarray | None: ...

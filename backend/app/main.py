@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from app.api import routes_analyze, routes_health
 from app.config import Settings, get_settings
 from app.errors import AppError
-from app.models.registry import build_depth, build_detectors
+from app.models.registry import build_depth, build_detectors, build_segmenter
 from app.services.pipeline import AnalysisPipeline
 
 log = logging.getLogger("nova")
@@ -29,8 +29,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             depth = build_depth(settings)
             detectors = build_detectors(settings)
-            app.state.pipeline = AnalysisPipeline(depth, detectors, settings)
-            log.info("Ready: depth=%s device=%s detectors=%s", depth.model_id, depth.device, settings.detector_names)
+            segmenter = build_segmenter(settings)
+            app.state.pipeline = AnalysisPipeline(depth, detectors, settings, segmenter)
+            log.info(
+                "Ready: depth=%s device=%s detectors=%s segmenter=%s",
+                depth.model_id, depth.device, settings.detector_names, settings.segmenter or None,
+            )
         except Exception as exc:  # keep serving /health so the failure is visible
             log.exception("Model loading failed")
             if settings.fail_on_model_error:

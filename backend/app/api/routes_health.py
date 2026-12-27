@@ -16,7 +16,7 @@ def health(request: Request) -> HealthResponse:
             status="degraded",
             depth_model=settings.depth_model_id,
             device="unavailable",
-            detectors_enabled=settings.detector_names,
+            detectors_enabled=settings.detector_names + ([settings.segmenter] if settings.segmenter else []),
             error=getattr(request.app.state, "load_error", None),
         )
     return HealthResponse(
