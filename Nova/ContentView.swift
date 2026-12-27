@@ -1,0 +1,480 @@
+import PhotosUI
+import SwiftUI
+
+/// Nova's main screen: latest answer, recent questions, and an ask bar.
+/// Glasses connection and settings live in sheets to keep this screen focused.
+struct ContentView: View {
+    @Bindable var model: NovaModel
+
+    @State private var showingGlasses = false
+    @State private var showingSettings = false
+    @State private var pickedPhoto: PhotosPickerItem?
+    @FocusState private var questionFocused: Bool
+
+    private var glasses: GlassesManager { model.glasses }
+    private var dictation: DictationService { model.dictation }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    WakeWordCard(model: model)
+
+                    if let result = model.lastResult {
+                        ResultCard(result: result, units: model.units, speech: model.speech)
+                    } else {
+                        EmptyStateView()
+                    }
+
+                    if model.history.count > 1 {
+                        RecentList(results: Array(model.history.dropFirst()), units: model.units)
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+                .animation(.smooth, value: model.lastResult?.id)
+                .animation(.smooth, value: model.history.count)
+            }
+            .sensoryFeedback(.success, trigger: model.lastResult?.id)
+            .sensoryFeedback(.impact(weight: .light), trigger: model.wakeWord.state == .hearing)
+            .task(id: currentError) {
+                // Errors fade away on their own after a few seconds.
+                guard currentError != nil else { return }
+                try? await Task.sleep(for: .seconds(6))
+                withAnimation(.smooth) {
+                    model.errorMessage = nil
+                    glasses.lastError = nil
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Nova")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showingGlasses = true } label: {
+                        StatusPill(status: GlassesStatus(glasses: glasses))
+                    }
+                    .accessibilityLabel("Glasses: \(GlassesStatus(glasses: glasses).title)")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showingSettings = true } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("Settings")
+                }
+            }
+            .safeAreaInset(edge: .top) { errorBanner }
+            .safeAreaInset(edge: .bottom) { askBar }
+            .sheet(isPresented: $showingGlasses) {
+                GlassesSheet(model: model)
+            }
+            .sheet(isPresented: $showingSettings) {
+                SettingsSheet(model: model)
+            }
+            .onChange(of: pickedPhoto) { _, item in
+                Task { await loadPickedPhoto(item) }
+            }
+            .onChange(of: dictation.transcript) { _, newValue in
+                // Live-fill the field only for the in-app mic, not the hands-free flow.
+                if dictation.isListening, model.phase == .idle, !newValue.isEmpty {
+                    model.question = QueryText.clean(newValue)
+                }
+            }
+        }
+    }
+
+    // MARK: Ask bar
+
+    private var isMicActive: Bool { dictation.isListening && model.phase == .idle }
+
+    private var phaseIcon: String {
+        switch model.phase {
+        case .listening: "waveform"
+        case .findingPhoto: "photo.on.rectangle"
+        case .capturing: "camera"
+        case .wakingServer: "server.rack"
+        case .measuring, .idle: "ruler"
+        }
+    }
+
+    private var askBar: some View {
+        VStack(spacing: 10) {
+            if model.phase != .idle {
+                Label(model.phase.label, systemImage: phaseIcon)
+                    .symbolEffect(.variableColor.iterative, isActive: true)
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect()
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let photo = model.testPhoto {
+                TestPhotoChip(image: photo) {
+                    pickedPhoto = nil
+                    model.setTestPhoto(nil)
+                }
+            }
+
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    let pickerIcon = model.usesTestPhoto ? "photo.fill" : "photo"
+                    PhotosPicker(selection: $pickedPhoto, matching: .images) {
+                        Image(systemName: pickerIcon)
+                            .frame(width: 44, height: 44)
+                    }
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .accessibilityLabel("Use a test photo")
+
+                    HStack(spacing: 4) {
+                        TextField("Ask Nova…", text: $model.question, axis: .vertical)
+                            .lineLimit(1...3)
+                            .focused($questionFocused)
+                            .submitLabel(.go)
+                            .onSubmit(measure)
+
+                        Button {
+                            Task { await model.toggleDictation() }
+                        } label: {
+                            Image(systemName: isMicActive ? "stop.circle.fill" : "mic")
+                                .foregroundStyle(isMicActive ? .red : .secondary)
+                                .contentTransition(.symbolEffect(.replace))
+                                .frame(width: 32, height: 32)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.phase != .idle || model.isWakeWordOn)
+                        .accessibilityLabel(isMicActive ? "Stop listening" : "Speak question")
+                    }
+                    .padding(.leading, 16)
+                    .padding(.trailing, 6)
+                    .frame(minHeight: 44)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 22))
+
+                    Button(action: measure) {
+                        Image(systemName: "ruler.fill")
+                            .font(.headline)
+                            .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.circle)
+                    .disabled(!model.canMeasure)
+                    .accessibilityLabel("Measure")
+                }
+            }
+
+            if !model.canMeasure, model.phase == .idle {
+                Text("The glasses camera isn't available. Pick a test photo, or change Photo Source in Settings.")
+                    .multilineTextAlignment(.center)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+        .animation(.smooth, value: model.phase)
+        .animation(.smooth, value: model.usesTestPhoto)
+    }
+
+    private func measure() {
+        questionFocused = false
+        let question = model.question.isEmpty ? NovaModel.exampleQuestion : model.question
+        Task { await model.ask(question) }
+    }
+
+    private func loadPickedPhoto(_ item: PhotosPickerItem?) async {
+        guard let item else { return }
+        do {
+            model.setTestPhoto(try await item.loadTransferable(type: Data.self))
+        } catch {
+            model.errorMessage = "Couldn't load that photo: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Error banner
+
+    private var currentError: String? {
+        model.errorMessage ?? glasses.lastError
+    }
+
+    @ViewBuilder
+    private var errorBanner: some View {
+        if let message = currentError {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.subheadline.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    model.errorMessage = nil
+                    glasses.lastError = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.bold))
+                }
+                .accessibilityLabel("Dismiss error")
+            }
+            .foregroundStyle(.white)
+            .padding(14)
+            .background(.red.gradient, in: .rect(cornerRadius: 16))
+            .padding(.horizontal)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+}
+
+// MARK: - Components
+
+/// Compact glasses status shown in the toolbar.
+private struct StatusPill: View {
+    let status: GlassesStatus
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(status.color)
+                .frame(width: 8, height: 8)
+            Text(status.shortTitle)
+                .font(.subheadline.weight(.medium))
+                .contentTransition(.opacity)
+        }
+        .animation(.smooth, value: status.shortTitle)
+    }
+}
+
+/// The on/off switch for the "Nova" wake word, with live status.
+private struct WakeWordCard: View {
+    let model: NovaModel
+
+    private var listener: WakeWordListener { model.wakeWord }
+
+    private var subtitle: String {
+        switch listener.state {
+        case .off: "Off. Turn on to ask hands-free."
+        case .waiting:
+            model.photoSource == .latestPhoto && !model.usesTestPhoto
+                ? "Take a photo, then say “Nova, how far is that?”"
+                : "Say “Nova, how far away is that ladder?”"
+        case .hearing: listener.heardText.isEmpty ? "Listening…" : "“\(listener.heardText)”"
+        case .paused: "Answering…"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: listener.isOn ? "waveform" : "mic.slash")
+                .font(.title2)
+                .foregroundStyle(listener.isOn ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .symbolEffect(.variableColor.iterative, isActive: listener.state == .hearing)
+                .frame(width: 32)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Listen for “Nova”")
+                    .font(.headline)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .contentTransition(.opacity)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Toggle("Listen for Nova", isOn: Binding(
+                get: { listener.isOn },
+                set: { isOn in Task { await model.setWakeWord(isOn) } }
+            ))
+            .labelsHidden()
+        }
+        .padding(16)
+        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+        .animation(.smooth, value: listener.state)
+    }
+}
+
+/// Shown before the first answer: how to talk to Nova.
+private struct EmptyStateView: View {
+    private let examples = [
+        ("arrow.left.and.right", "How far away is that ladder?"),
+        ("arrow.up.and.down", "How tall is that door?"),
+        ("cube", "What are the dimensions of this box?"),
+    ]
+
+    var body: some View {
+        VStack(spacing: 24) {
+            VStack(spacing: 12) {
+                Image(systemName: "eyeglasses")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+                Text("“Nova, how far is that?”")
+                    .font(.title2.bold())
+                    .multilineTextAlignment(.center)
+                Text("Turn on Listen for Nova, then say “Nova” and ask about anything you can see.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.top, 32)
+
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(examples, id: \.1) { icon, text in
+                    Label {
+                        Text(text)
+                    } icon: {
+                        Image(systemName: icon)
+                            .foregroundStyle(.tint)
+                            .frame(width: 24)
+                    }
+                    .font(.callout)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+            .background(.background.secondary, in: .rect(cornerRadius: 20))
+        }
+    }
+}
+
+/// The latest answer, with the measurement front and center.
+private struct ResultCard: View {
+    let result: NovaResult
+    let units: MeasurementUnits
+    let speech: SpeechService
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Label(result.intent.displayName, systemImage: result.intent.systemImage)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tint)
+                if result.isPractice {
+                    Text("Practice")
+                        .font(.caption2.weight(.bold))
+                        .textCase(.uppercase)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.orange.opacity(0.18), in: .capsule)
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("Practice model, made-up numbers")
+                }
+                Spacer()
+                Text(result.date, style: .time)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let headline = MeasurementSpeaker.headline(for: result.answer, units: units) {
+                Text(headline)
+                    .font(.system(size: 56, weight: .bold, design: .rounded))
+                    .minimumScaleFactor(0.4)
+                    .lineLimit(1)
+                    .contentTransition(.numericText())
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(result.answer.displayText ?? result.spokenText)
+                    .font(.body)
+                if let note = result.answer.confidenceNote, !note.isEmpty {
+                    Label(note, systemImage: "info.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Text("“\(result.question)”")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .textSelection(.enabled)
+
+            if let image = result.image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 200)
+                    .clipShape(.rect(cornerRadius: 14))
+                    .accessibilityLabel("Photo Nova measured")
+            }
+
+            Button {
+                speech.isSpeaking ? speech.stop() : speech.speak(result.spokenText)
+            } label: {
+                Label(speech.isSpeaking ? "Stop" : "Replay",
+                      systemImage: speech.isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(.glass)
+        }
+        .padding(20)
+        .background(.background.secondary, in: .rect(cornerRadius: 24))
+    }
+}
+
+private struct RecentList: View {
+    let results: [NovaResult]
+    let units: MeasurementUnits
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Recent")
+                .font(.headline)
+                .padding(.leading, 4)
+
+            VStack(spacing: 0) {
+                ForEach(results) { item in
+                    HStack(spacing: 12) {
+                        Image(systemName: item.intent.systemImage)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        Text(item.question)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Spacer()
+                        if let headline = MeasurementSpeaker.headline(for: item.answer, units: units) {
+                            Text(headline)
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                        }
+                    }
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 16)
+                    .accessibilityElement(children: .combine)
+
+                    if item.id != results.last?.id {
+                        Divider().padding(.leading, 52)
+                    }
+                }
+            }
+            .background(.background.secondary, in: .rect(cornerRadius: 20))
+        }
+    }
+}
+
+private struct TestPhotoChip: View {
+    let image: UIImage
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 32, height: 32)
+                .clipShape(.rect(cornerRadius: 8))
+                .accessibilityHidden(true)
+            Text("Using test photo")
+                .font(.subheadline.weight(.medium))
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove test photo")
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 12)
+        .padding(.vertical, 6)
+        .glassEffect()
+        .transition(.scale.combined(with: .opacity))
+    }
+}

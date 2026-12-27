@@ -1,0 +1,7 @@
+# Local secrets
+Nova/Secrets.swift
+
+# Xcode
+xcuserdata/
+DerivedData/
+.DS_Store
