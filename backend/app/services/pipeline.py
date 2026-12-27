@@ -71,11 +71,31 @@ class AnalysisPipeline:
         target: str | None = None,
     ) -> AnalyzeResponse:
         t0 = time.perf_counter()
-        width, height = image.size
-        focal_px = geometry.focal_from_hfov(width, fov_deg if fov_deg is not None else self.settings.default_hfov_deg)
+        orig_w, orig_h = image.size
+        hfov = fov_deg if fov_deg is not None else self.settings.default_hfov_deg
+        geometry.focal_from_hfov(orig_w, hfov)  # validates the FOV
 
-        # Validate the ROI before spending time on inference.
-        roi_box = geometry.parse_roi(roi, width, height)
+        # Validate the ROI (in original-image coordinates) before spending time on inference.
+        roi_box = geometry.parse_roi(roi, orig_w, orig_h)
+
+        # Every model works at <= ~1024 px internally, so a 12 MP photo only costs time. Distance and size depend
+        # on angles and proportions, not pixel count, so shrinking first doesn't change the answer.
+        limit = self.settings.max_image_side
+        if limit and max(orig_w, orig_h) > limit:
+            scale = limit / max(orig_w, orig_h)
+            image = image.resize(
+                (max(1, round(orig_w * scale)), max(1, round(orig_h * scale))), Image.Resampling.BILINEAR,
+                reducing_gap=2.0,
+            )
+            if roi_box is not None:
+                sx, sy = image.width / orig_w, image.height / orig_h
+                roi_box = PixelBox(
+                    int(roi_box.x0 * sx), int(roi_box.y0 * sy),
+                    max(int(roi_box.x0 * sx) + 1, round(roi_box.x1 * sx)),
+                    max(int(roi_box.y0 * sy) + 1, round(roi_box.y1 * sy)),
+                )
+        width, height = image.size
+        focal_px = geometry.focal_from_hfov(width, hfov)
         parsed = self._parse(prompt)
         query = (target or "").strip() or parsed.target
         chosen = self._choose_target(image, query, roi_box, parsed.side)
@@ -105,8 +125,8 @@ class AnalysisPipeline:
         )
         latency_ms = round((time.perf_counter() - t0) * 1000)
         log.info(
-            "analyze %dx%d query=%r target=%s label=%r detect=%.0fms depth=%.0fms total=%dms distance=%s",
-            width, height, query, chosen.kind, chosen.label, (t_target - t0) * 1000,
+            "analyze %dx%d->%dx%d query=%r target=%s label=%r detect=%.0fms depth=%.0fms total=%dms distance=%s",
+            orig_w, orig_h, width, height, query, chosen.kind, chosen.label, (t_target - t0) * 1000,
             (t_depth - t_target) * 1000, latency_ms,
             f"{distance_m:.2f}m" if distance_m is not None else "none",
         )

@@ -105,6 +105,14 @@ class Server:
         print(result)
         return result
 
+    @modal.method()
+    def measure(self, image_bytes: bytes, target: str | None, fov_deg: float, prompt: str = "How far is it?") -> dict:
+        """Measure one photo at a given field of view (used by calibrate.py)."""
+        from app.services.imaging import decode_image
+
+        img = decode_image(image_bytes, 64 * 1024 * 1024)
+        return self.pipeline.run(img, prompt, fov_deg, target=target).model_dump()
+
 
 @app.function(image=image, gpu=GPU, volumes={CACHE_DIR: model_cache}, timeout=1800)
 def download_model():
@@ -161,6 +169,13 @@ def selftest(image_url: str = SAMPLE_IMAGE_URL, fov_deg: float = 60.0):
         got = parser.parse(q)
         ms = (time.perf_counter() - t) * 1000
         print(f"[parse] {q!r}: llm={got} ({ms:.0f}ms) rules={rules.parse(q)}", flush=True)
+
+    for q, r in [("slipper", "shoe"), ("boot", "shoe"), ("kitten", "cat"), ("mug", "cup"), ("stool", "chair"),
+                 ("giraffe", "cat"), ("dog", "cat"), ("toothbrush", "remote"), ("yellow disk", "clock"),
+                 ("water bottle", "cup"), ("hand", "person"), ("tablet", "laptop"), ("rug", "floor")]:
+        t = time.perf_counter()
+        print(f"[kind] {q!r} vs {r!r}: llm={parser.same_kind(q, r)} ({(time.perf_counter() - t) * 1000:.0f}ms)",
+              flush=True)
 
     img = Image.open(io.BytesIO(urllib.request.urlopen(image_url, timeout=30).read())).convert("RGB")
     pipeline = AnalysisPipeline(depth, detectors, settings, segmenter, parser)

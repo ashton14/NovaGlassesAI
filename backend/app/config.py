@@ -32,10 +32,13 @@ class Settings(BaseSettings):
         0.5, description="A center-point mask larger than this share of the image is treated as background."
     )
 
+    max_image_side: int = Field(1600, description="Shrink larger photos to this long side before analysis; 0 = off.")
+
     # --- Geometry ----------------------------------------------------------
     default_hfov_deg: float = Field(
-        75.0,
-        description="Horizontal FOV assumed when the client sends none. Placeholder; calibrate for your camera.",
+        72.0,
+        description="Horizontal FOV assumed when the client sends none. 72 deg is calibrated for Ray-Ban Meta "
+        "(Gen 2) portrait photos with calibrate.py; recalibrate for another camera.",
     )
     center_fraction: float = Field(0.1, gt=0, le=1, description="Size of the default center box, per axis.")
     high_spread_ratio: float = Field(0.5, description="(p90-p10)/median above which the region is flagged as mixed.")

@@ -38,3 +38,50 @@ def test_dimensions_and_detection_phrase():
 def test_no_distance():
     out = p.build_answer(distance_m=None, target_kind="center")
     assert "couldn't" in out.answer
+
+
+def test_intents_in_order_of_mention():
+    assert p.measurement_intents("How tall is that tree?") == ["height"]
+    assert p.measurement_intents("how far away is the door and how wide is it") == ["distance", "width"]
+    assert p.measurement_intents("how long is the couch") == ["length"]
+    assert p.measurement_intents("how big is the mug") == ["size"]
+    assert p.measurement_intents("what's that?") == []
+    assert p.measurement_intents("Estimate distance and size of what is in the center of my view.") == [
+        "distance", "size"]
+
+
+def test_height_question_leads_with_height():
+    out = p.build_answer(distance_m=5.0, target_kind="detection", label="person", dimensions_m=(0.5, 1.75),
+                         prompt="how tall is the guy in the blue shirt")
+    assert out.answer == "The person is about 5.5 feet tall. It's about 16 feet away."
+    assert out.spoken_answer == "The person is about five and a half feet tall. It's about sixteen feet away."
+
+
+def test_other_dimension_questions_lead_with_that_dimension():
+    dims = (0.9, 2.0)
+    wide = p.build_answer(distance_m=3.0, target_kind="detection", label="door", dimensions_m=dims,
+                          prompt="How wide is the door?")
+    assert wide.answer.startswith("The door is about 3 feet wide.")
+    long = p.build_answer(distance_m=3.0, target_kind="detection", label="door", dimensions_m=dims,
+                          prompt="how long is it", )
+    assert long.answer.startswith("The door is about 6.5 feet long.")
+    big = p.build_answer(distance_m=1.0, target_kind="detection", label="mug", dimensions_m=(0.35, 0.23),
+                         prompt="how big is the mug")
+    assert big.answer == "The mug is roughly 14 by 9 inches. It's about 3.5 feet away."
+    metric = p.build_answer(distance_m=2.0, target_kind="center_object", dimensions_m=(0.4, 0.8),
+                            prompt="how high is that in centimeters")
+    assert metric.answer.startswith("The object in the center of your view is about 80 centimeters tall.")
+    assert metric.spoken_answer.startswith("That's about eighty centimeters tall.")
+
+
+def test_distance_first_when_asked_first():
+    out = p.build_answer(distance_m=5.0, target_kind="detection", label="tree", dimensions_m=(2.0, 6.0),
+                         prompt="how far is the tree and how tall is it")
+    assert out.answer == "The tree is about 16 feet away. It's about 19.5 feet tall."
+
+
+def test_height_question_without_an_object():
+    out = p.build_answer(distance_m=2.0, target_kind="center", prompt="how tall is the giraffe", not_found="giraffe")
+    assert out.answer.startswith("I couldn't find a giraffe. I can't measure its height")
+    plain = p.build_answer(distance_m=2.0, target_kind="center", prompt="how tall is that")
+    assert plain.answer.startswith("I couldn't make out a single object to measure its height.")

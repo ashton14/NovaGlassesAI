@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 .env
 .pytest_cache/
+
+# Calibration photos are personal; keep them local
+calibration/

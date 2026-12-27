@@ -128,7 +128,7 @@ def test_detector_plugin_is_used():
             )
             body = r.json()
             assert body["pipeline"]["detector_model"] == "fake-detector-v0"
-            assert body["answer"].startswith("The coffee mug is about")
+            assert body["answer"].startswith("The coffee mug is roughly")
             assert body["estimated_dimensions_meters"] is not None
             assert "object mask" in body["confidence_note"]
     finally:
@@ -210,7 +210,7 @@ def test_named_object_is_detected_then_segmented():
         assert c.get("/health").json()["detectors_enabled"] == ["boxdet", "squareseg"]
         body = _ask(c, "How big is the cat?")
         assert c.detector.queries == ["cat"]
-        assert body["answer"].startswith("The cat is about 6.5 feet away.")
+        assert body["answer"] == "The cat is roughly 2 by 2 feet. It's about 6.5 feet away."
         assert body["pipeline"]["detector_model"] == "box-detector + square-seg"
         # 100 px mask at 2 m with focal 320 px (640 px wide, 90 deg) -> 0.625 m
         assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
@@ -237,8 +237,8 @@ def test_unnamed_object_uses_center_point_segmentation():
     with detection_client() as c:
         body = _ask(c, "how big is that?")
         assert c.detector.queries == []  # nothing to search for
-        assert body["answer"].startswith("The object in the center of your view is about 6.5 feet away.")
-        assert body["spoken_answer"].startswith("That's about six and a half feet away.")
+        assert body["answer"].startswith("The object in the center of your view is roughly 2 by 2 feet.")
+        assert body["spoken_answer"].startswith("That's roughly two by two feet.")
         assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
         assert body["pipeline"]["detector_model"] == "square-seg"
 
@@ -266,3 +266,19 @@ def test_side_word_picks_leftmost_object():
         assert center["estimated_dimensions_meters"] == {"width": 2.0, "height": 1.5}
         # left cat box: 128 x 96 px at 2 m, focal 320 -> 0.8 x 0.6 m
         assert left["estimated_dimensions_meters"] == {"width": 0.8, "height": 0.6}
+
+
+def test_large_photo_is_shrunk_without_changing_the_answer():
+    big = make_image_bytes(size=(3200, 2400))
+    roi = '{"x":1200,"y":900,"w":800,"h":600,"units":"px"}'  # pixel ROI in original-photo coordinates
+    results = []
+    for limit in (0, 800):
+        s = Settings(_env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=90.0, max_image_side=limit)
+        with TestClient(create_app(s)) as c:
+            r = c.post("/analyze", files={"image": ("a.jpg", big, "image/jpeg")}, data={"roi_json": roi})
+            assert r.status_code == 200, r.text
+            results.append(r.json())
+    full, small = results
+    assert full["distance_meters"] == small["distance_meters"] == 2.0
+    # 800 px of 3200 at 90 deg (focal 1600 px) and 2 m -> 1.0 x 0.75 m, whatever the resolution
+    assert full["estimated_dimensions_meters"] == small["estimated_dimensions_meters"] == {"width": 1.0, "height": 0.75}

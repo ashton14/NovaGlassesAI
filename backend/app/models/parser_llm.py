@@ -91,6 +91,30 @@ class LlmQueryParser:
             log.warning("LLM parser gave an unusable reply for %r: %r", prompt, reply)
         return parsed
 
+    def same_kind(self, query: str, rival: str) -> bool | None:
+        """Ask the LLM whether a detection labelled ``rival`` could be the ``query`` object."""
+        messages = [{"role": "user", "content": KIND_PROMPT.format(query=query, rival=rival)}]
+        text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = self.tokenizer(text, return_tensors="pt").to(self.device)
+        with self._lock, self._torch.inference_mode():
+            output = self.model.generate(
+                **inputs, max_new_tokens=3, do_sample=False, pad_token_id=self.tokenizer.eos_token_id
+            )
+        reply = self.tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        word = reply.strip().lower()
+        log.info("same_kind(%r, %r) -> %r", query, rival, word)
+        if word.startswith("yes"):
+            return True
+        if word.startswith("no"):
+            return False
+        return None
+
+
+KIND_PROMPT = """An object detector labelled something in a photo as "{rival}". The user asked about "{query}".
+Could that detected thing be the "{query}"? Answer yes only if a {query} is a kind of {rival} or another name for it.
+Examples: sandal vs shoe -> yes. kitten vs cat -> yes. mug vs cup -> yes. dog vs cat -> no. giraffe vs cat -> no.
+cup vs bottle -> no. Answer with one word: yes or no."""
+
 
 def parse_reply(reply: str) -> ParsedQuery | None:
     """Validate the model's JSON. Anything malformed returns None so the caller falls back to rules."""

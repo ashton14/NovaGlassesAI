@@ -24,6 +24,11 @@ def build_pipeline(settings: Settings) -> AnalysisPipeline:
     detectors = build_detectors(settings)
     segmenter = build_segmenter(settings)
     parser = build_parser(settings)
+    # Let detectors ask the LLM whether e.g. a "shoe" detection could be the "slipper" asked about.
+    same_kind = getattr(parser, "same_kind", None)
+    for detector in detectors:
+        if same_kind is not None and hasattr(detector, "same_kind"):
+            detector.same_kind = same_kind
     log.info(
         "Ready: depth=%s device=%s detectors=%s segmenter=%s parser=%s",
         depth.model_id, depth.device, settings.detector_names, settings.segmenter or None, parser.model_id,

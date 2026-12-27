@@ -24,6 +24,35 @@ CONTRAST_CLASSES = (
 
 _WORD_RE = re.compile(r"[a-z]+")
 
+# Things that are a kind of (or another name for) a contrast class, so that class winning the double-check
+# doesn't mean the object is absent ("sandal" vs "shoe"). Anything not listed is asked of the LLM, if any.
+KIND_OF: dict[str, set[str]] = {
+    "shoe": {"sandal", "slipper", "sneaker", "boot", "heel", "loafer", "cleat", "croc", "flip flop", "trainer",
+             "footwear", "flat", "moccasin"},
+    "person": {"man", "woman", "guy", "girl", "boy", "kid", "child", "baby", "toddler", "people", "lady", "dude",
+               "human", "adult", "teenager", "friend", "player"},
+    "cat": {"kitten", "kitty"},
+    "dog": {"puppy", "pup"},
+    "cup": {"mug", "glass", "teacup", "tumbler"},
+    "couch": {"sofa", "loveseat", "settee"},
+    "chair": {"armchair", "stool", "seat", "recliner"},
+    "phone": {"iphone", "smartphone", "cellphone", "cell phone", "mobile"},
+    "tv": {"television", "monitor", "screen"},
+    "laptop": {"computer", "notebook", "macbook"},
+    "bag": {"backpack", "purse", "handbag", "suitcase", "tote"},
+    "bottle": {"water bottle", "flask", "jar"},
+    "table": {"desk", "counter", "nightstand"},
+    "car": {"truck", "van", "suv", "taxi", "vehicle", "jeep"},
+    "bicycle": {"bike"},
+    "plant": {"flower", "succulent", "cactus"},
+    "book": {"notebook", "magazine"},
+    "box": {"package", "crate", "carton"},
+    "sign": {"stop sign", "street sign"},
+    "door": {"doorway", "gate"},
+    "lamp": {"light"},
+    "pillow": {"cushion"},
+}
+
 
 def _words(text: str) -> set[str]:
     """Lowercase words with a plural 's' stripped, so 'cats' matches 'cat'."""
@@ -42,6 +71,7 @@ class GroundingDinoDetector:
         contrast_classes: tuple[str, ...] = CONTRAST_CLASSES,
         verify_threshold: float = 0.15,
         rival_margin: float = 0.05,
+        same_kind=None,
     ):
         import torch
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
@@ -53,6 +83,9 @@ class GroundingDinoDetector:
         self.contrast_classes = contrast_classes
         self.verify_threshold = verify_threshold
         self.rival_margin = rival_margin
+        # Optional callable(query, rival) -> bool | None, e.g. backed by the LLM parser; set after construction.
+        self.same_kind = same_kind
+        self._kin_cache: dict[tuple[str, str], bool] = {}
         log.info("Loading %s on %s", model_id, self.device)
         self._torch = torch
         self.processor = AutoProcessor.from_pretrained(model_id)
@@ -120,11 +153,33 @@ class GroundingDinoDetector:
                 elif v_score > rival:
                     rival, rival_label = v_score, label
             if rival > own + self.rival_margin:
-                log.info("gdino %r: dropped box %.2f, looks more like %r (%.2f vs %.2f)",
-                         query, score, rival_label, rival, own)
-                continue
+                if self._is_kind(query, rival_label):
+                    log.info("gdino %r: kept box %.2f; %r is the same kind of thing", query, score, rival_label)
+                else:
+                    log.info("gdino %r: dropped box %.2f, looks more like %r (%.2f vs %.2f)",
+                             query, score, rival_label, rival, own)
+                    continue
             detections.append(Detection(label=query, score=score, box_xyxy=box))
         return detections
+
+
+    def _is_kind(self, query: str, rival: str) -> bool:
+        """Is the query a kind of / another name for the rival label ("sandal" vs "shoe")? Cached."""
+        key = (query, rival)
+        if key in self._kin_cache:
+            return self._kin_cache[key]
+        query_words, rival_words = _words(query), _words(rival)
+        answer = None
+        for cls, kinds in KIND_OF.items():
+            if _words(cls) == rival_words:
+                answer = any(_words(k) <= query_words for k in kinds) or None
+        if answer is None and self.same_kind is not None:
+            try:
+                answer = self.same_kind(query, rival)
+            except Exception:
+                log.exception("same_kind check failed")
+        self._kin_cache[key] = bool(answer)
+        return bool(answer)
 
 
 def _iou(a: tuple, b: tuple) -> float:

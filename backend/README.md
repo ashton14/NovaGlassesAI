@@ -119,7 +119,13 @@ Errors come back as `{"detail": "..."}`:
 3. The region is a center box (`NOVA_CENTER_FRACTION` of each axis), the ROI, or the chosen detection's box or mask. Its distance is the median of the valid depths between the 10th and 90th percentiles. A wide spread adds a "rough" caveat.
 4. Size uses the pinhole model: `width_m = box_width_px * distance / focal_px`.
 
-**Calibrate the FOV.** `NOVA_DEFAULT_HFOV_DEG=75` is a placeholder. Metric depth and size both scale with focal length, so measure your camera's actual horizontal FOV, or have the app send `fov_deg`. Remember to use the FOV for the image orientation you actually upload.
+**Calibrating the field of view.** Distance scales directly with the assumed horizontal field of view; size doesn't depend on it. The default, `NOVA_DEFAULT_HFOV_DEG=72`, was calibrated from Ray-Ban Meta (Gen 2) portrait photos (3024×4032) of objects 5–7 ft away, measured with a tape measure. At that value each photo came within about ±10%. The photo metadata says a 13 mm-equivalent lens (about 90°), but the photos are lens-corrected, and the calibrated value also absorbs the depth model's own bias, so use the calibrated value.
+
+To recalibrate, for example for another camera or with more photos:
+1. Put photos in `backend/calibration/` named `<object>_<distance>.jpg`. A bare number means inches; `ft`, `m` and `cm` suffixes also work, e.g. `white_pillow_70.jpeg` or `door_6ft.jpg`. Use full, uncropped photos. The folder is git-ignored.
+2. Run `python calibrate.py`. It measures each named object with the deployed server and prints the best-fitting field of view and the error per photo.
+
+If a video stream or a crop has a different field of view, have the app send `fov_deg`.
 
 ## Layout
 ```
