@@ -12,29 +12,41 @@ from fastapi.responses import JSONResponse
 from app.api import routes_analyze, routes_health
 from app.config import Settings, get_settings
 from app.errors import AppError
-from app.models.registry import build_depth, build_detectors, build_segmenter
+from app.models.registry import build_depth, build_detectors, build_parser, build_segmenter
 from app.services.pipeline import AnalysisPipeline
 
 log = logging.getLogger("nova")
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def build_pipeline(settings: Settings) -> AnalysisPipeline:
+    """Load every configured model. Slow (seconds); call once per process."""
+    depth = build_depth(settings)
+    detectors = build_detectors(settings)
+    segmenter = build_segmenter(settings)
+    parser = build_parser(settings)
+    log.info(
+        "Ready: depth=%s device=%s detectors=%s segmenter=%s parser=%s",
+        depth.model_id, depth.device, settings.detector_names, settings.segmenter or None, parser.model_id,
+    )
+    return AnalysisPipeline(depth, detectors, settings, segmenter, parser)
+
+
+def create_app(settings: Settings | None = None, pipeline: AnalysisPipeline | None = None) -> FastAPI:
+    """Build the API. Pass ``pipeline`` to reuse already-loaded models (e.g. restored from a Modal snapshot);
+    otherwise models load at startup."""
     settings = settings or get_settings()
     logging.basicConfig(level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.pipeline = None
         app.state.load_error = None
+        if pipeline is not None:
+            app.state.pipeline = pipeline
+            yield
+            return
+        app.state.pipeline = None
         try:
-            depth = build_depth(settings)
-            detectors = build_detectors(settings)
-            segmenter = build_segmenter(settings)
-            app.state.pipeline = AnalysisPipeline(depth, detectors, settings, segmenter)
-            log.info(
-                "Ready: depth=%s device=%s detectors=%s segmenter=%s",
-                depth.model_id, depth.device, settings.detector_names, settings.segmenter or None,
-            )
+            app.state.pipeline = build_pipeline(settings)
         except Exception as exc:  # keep serving /health so the failure is visible
             log.exception("Model loading failed")
             if settings.fail_on_model_error:

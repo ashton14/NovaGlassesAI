@@ -39,6 +39,7 @@ image = (
             "NOVA_DEVICE": "cuda",
             "NOVA_DETECTORS": "grounding_dino",
             "NOVA_SEGMENTER": "sam2",
+            "NOVA_QUERY_PARSER": "llm",
             "NOVA_FAIL_ON_MODEL_ERROR": "true",  # fail loudly instead of serving 503s from a broken container
         }
     )
@@ -50,21 +51,59 @@ model_cache = modal.Volume.from_name("nova-model-cache", create_if_missing=True)
 
 app = modal.App("nova-glasses-server")
 
+SAMPLE_IMAGE_URL = "http://images.cocodataset.org/val2017/000000039769.jpg"  # two cats on a couch
 
-@app.function(
+
+@app.cls(
     image=image,
     gpu=GPU,
     volumes={CACHE_DIR: model_cache},
     secrets=[modal.Secret.from_name("nova-api-key")],
     scaledown_window=IDLE_SECS,
     timeout=180,
+    # Snapshot the process (GPU memory included) after the models load, and restore it on later cold
+    # starts instead of loading the models again.
+    enable_memory_snapshot=True,
+    experimental_options={"enable_gpu_snapshot": True},
 )
 @modal.concurrent(max_inputs=8)  # inference itself is serialized by a lock; this lets uploads overlap
-@modal.asgi_app()
-def fastapi_app():
-    from app.main import create_app
+class Server:
+    @modal.enter(snap=True)
+    def load_models(self):
+        from app.config import get_settings
+        from app.main import build_pipeline
 
-    return create_app()
+        self.pipeline = build_pipeline(get_settings())
+        # Run every model once so GPU kernels and caches are initialised before the snapshot is taken;
+        # otherwise the first real question after each restore pays that cost (about 2 s).
+        import numpy as np
+        from PIL import Image
+
+        rng = np.random.default_rng(0)
+        warm = Image.fromarray(rng.integers(0, 255, (960, 720, 3), dtype=np.uint8))
+        for prompt in ("How far is the chair?", "How big is that?"):
+            self.pipeline.run(warm, prompt)
+
+    # The label keeps the same URL the function-based version used.
+    @modal.asgi_app(label="nova-glasses-server-fastapi-app")
+    def web(self):
+        from app.main import create_app
+
+        return create_app(pipeline=self.pipeline)
+
+    @modal.method()
+    def check(self, prompt: str = "How big is the remote?", image_url: str = SAMPLE_IMAGE_URL) -> dict:
+        """Run one question through the live (snapshot-restored) server, without the API key:
+        `modal run modal_app.py::Server.check`."""
+        import io
+        import urllib.request
+
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(urllib.request.urlopen(image_url, timeout=30).read())).convert("RGB")
+        result = self.pipeline.run(img, prompt, 60.0).model_dump()
+        print(result)
+        return result
 
 
 @app.function(image=image, gpu=GPU, volumes={CACHE_DIR: model_cache}, timeout=1800)
@@ -79,9 +118,6 @@ def download_model():
     print(f"Cached {depth.model_id}, {[d.model_id for d in detectors]}, {segmenter and segmenter.model_id}")
 
 
-SAMPLE_IMAGE_URL = "http://images.cocodataset.org/val2017/000000039769.jpg"  # two cats on a couch
-
-
 @app.function(image=image, gpu=GPU, volumes={CACHE_DIR: model_cache}, timeout=900)
 def selftest(image_url: str = SAMPLE_IMAGE_URL, fov_deg: float = 60.0):
     """Run the full pipeline on a real photo on the GPU: `modal run modal_app.py::selftest`."""
@@ -93,17 +129,41 @@ def selftest(image_url: str = SAMPLE_IMAGE_URL, fov_deg: float = 60.0):
     from PIL import Image
 
     from app.config import Settings
-    from app.models.registry import build_depth, build_detectors, build_segmenter
+    from app.models.registry import build_depth, build_detectors, build_parser, build_segmenter
     from app.services.pipeline import AnalysisPipeline
+    from app.services.query import RuleQueryParser
 
     settings = Settings(_env_file=None)
     t0 = time.perf_counter()
     depth, detectors, segmenter = build_depth(settings), build_detectors(settings), build_segmenter(settings)
+    parser = build_parser(settings)
     model_cache.commit()
     print(f"models loaded on {depth.device} in {time.perf_counter() - t0:.1f}s", flush=True)
 
+    # Question understanding: LLM vs word rules, with timing.
+    rules = RuleQueryParser()
+    tricky = [
+        "How far is the red chair?",
+        "how big is that",
+        "how far is the furry thing on the couch",
+        "is the water bottle within arm's reach",
+        "can I fit my couch through that doorway",
+        "how far away is the second car from the left",
+        "how tall is the guy in the blue shirt",
+        "what's the distance to my keys",
+        "how far is the thing next to the lamp",
+        "is that toothbrush closer than a foot",
+        "Estimate distance and size of what is in the center of my view.",
+    ]
+    parser.parse("warm up")
+    for q in tricky:
+        t = time.perf_counter()
+        got = parser.parse(q)
+        ms = (time.perf_counter() - t) * 1000
+        print(f"[parse] {q!r}: llm={got} ({ms:.0f}ms) rules={rules.parse(q)}", flush=True)
+
     img = Image.open(io.BytesIO(urllib.request.urlopen(image_url, timeout=30).read())).convert("RGB")
-    pipeline = AnalysisPipeline(depth, detectors, settings, segmenter)
+    pipeline = AnalysisPipeline(depth, detectors, settings, segmenter, parser)
     questions = [
         "How far is that?",
         "How big is that?",

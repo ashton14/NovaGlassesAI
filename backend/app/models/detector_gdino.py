@@ -62,39 +62,49 @@ class GroundingDinoDetector:
         self._threshold_kw = "threshold" if "threshold" in params else "box_threshold"
         self._lock = threading.Lock()
 
-    def _run(self, image: Image.Image, phrases: list[str], threshold: float) -> list[tuple[str, float, tuple]]:
-        text = " . ".join(phrases) + " ."  # Grounding DINO expects "phrase one . phrase two ."
-        inputs = self.processor(images=image, text=text, return_tensors="pt").to(self.device)
+    def _run(
+        self, image: Image.Image, prompts: list[list[str]], thresholds: list[float]
+    ) -> list[list[tuple[str, float, tuple]]]:
+        """Run several text prompts against one image in a single batched forward pass."""
+        texts = [" . ".join(phrases) + " ." for phrases in prompts]  # Grounding DINO expects "a . b ."
+        inputs = self.processor(
+            images=[image] * len(texts), text=texts, padding="longest", return_tensors="pt"
+        ).to(self.device)
         with self._lock, self._torch.inference_mode():
             outputs = self.model(**inputs)
-        result = self.processor.post_process_grounded_object_detection(
+        results = self.processor.post_process_grounded_object_detection(
             outputs,
             inputs["input_ids"],
             text_threshold=self.text_threshold,
-            target_sizes=[(image.height, image.width)],
-            **{self._threshold_kw: threshold},
-        )[0]
-        labels = result.get("text_labels", result.get("labels"))
-        return [
-            ((label.strip() if isinstance(label, str) else ""), float(score), tuple(box))
-            for box, score, label in zip(result["boxes"].tolist(), result["scores"].tolist(), labels)
-        ]
+            target_sizes=[(image.height, image.width)] * len(texts),
+            **{self._threshold_kw: min(thresholds)},
+        )
+        out = []
+        for result, threshold in zip(results, thresholds):
+            labels = result.get("text_labels", result.get("labels"))
+            out.append([
+                ((label.strip() if isinstance(label, str) else ""), float(score), tuple(box))
+                for box, score, label in zip(result["boxes"].tolist(), result["scores"].tolist(), labels)
+                if score >= threshold
+            ])
+        return out
 
     def detect(self, image: Image.Image, query: str) -> list[Detection]:
-        """Two passes. 1: the query alone, for recall. 2: the query among common objects; a candidate is
+        """Two prompts (batched). 1: the query alone, for recall. 2: the query among common objects; a candidate is
         dropped only if pass 2 confidently gives its spot a different label (a cat asked for as "giraffe")."""
         query = query.strip().lower().rstrip(".")
         if not query:
             return []
         query_words = _words(query)
 
-        candidates = self._run(image, [query], self.box_threshold)
+        others = [c for c in self.contrast_classes if not (_words(c) & query_words)]
+        # Both passes in one batch: on a GPU this costs little more than one pass.
+        candidates, verify = self._run(
+            image, [[query], [query, *others]], [self.box_threshold, self.verify_threshold]
+        )
         log.info("gdino %r pass1: %s", query, [(round(s, 2), l) for l, s, _ in candidates[:5]])
         if not candidates:
             return []
-
-        others = [c for c in self.contrast_classes if not (_words(c) & query_words)]
-        verify = self._run(image, [query, *others], self.verify_threshold)
         log.info("gdino %r pass2: %s", query, [(round(s, 2), l) for l, s, _ in verify[:8]])
 
         detections = []

@@ -57,3 +57,15 @@ def extract_side(prompt: str | None) -> str | None:
         if w in _SIDES:
             return _SIDES[w]
     return None
+
+
+class RuleQueryParser:
+    """Word-rule parser: no model, used by default and as the fallback for the LLM parser."""
+
+    name = "rules"
+    model_id = "rules"
+
+    def parse(self, prompt: str):
+        from app.models.base import ParsedQuery
+
+        return ParsedQuery(extract_target(prompt), extract_side(prompt))

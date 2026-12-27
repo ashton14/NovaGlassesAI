@@ -46,7 +46,7 @@ curl -H "Authorization: Bearer <key>" -F image=@photo.jpg https://<your-url>/ana
 ```
 
 **What to expect:**
-- **First request after a quiet period:** about 20–60 s while a GPU container starts and loads the model.
+- **First request after a quiet period:** about 5–10 s while a GPU container starts. Modal restores a memory snapshot taken after the models loaded and warmed up, instead of loading them again. The first cold start after each `modal deploy` takes about 30 s, because that's when the snapshot is taken.
 - **Later requests:** about 1 s. The container stays warm for 1 minute after the last request; each new request restarts that timer.
 - **Cost:** roughly $0.80/hr on an L4, billed only while a container is running, so light personal use usually fits inside Modal's free monthly credit. Check current prices on Modal's pricing page.
 - **Logs and usage:** `modal app logs nova-glasses-server`, or the Modal dashboard.
@@ -57,6 +57,7 @@ curl -H "Authorization: Bearer <key>" -F image=@photo.jpg https://<your-url>/ana
 
 Redeploy after any code change with `modal deploy modal_app.py`.
 
+To check the live server, which is restored from its snapshot, without the API key, run `modal run modal_app.py::Server.check`.
 To check the model on the GPU without the API key, run `modal run modal_app.py::selftest`. It loads the model and analyzes a sample photo.
 To list any packages Depth Anything 3 needs that are missing from the image, run `modal run modal_app.py::check_install` (CPU only).
 
@@ -138,6 +139,12 @@ The Modal deployment turns on two extra models (`NOVA_DETECTORS=grounding_dino`,
 
 - **Grounding DINO** (`IDEA-Research/grounding-dino-base`) finds objects from a text description.
 - **SAM 2** (`facebook/sam2.1-hiera-small`) outlines the found object, so distance and size come from the object's own pixels, not the background behind it.
+
+**Understanding the question.** On Modal, a small open LLM, **Qwen2.5-1.5B-Instruct**, runs on the same GPU and turns the question into an object name and an optional side (`NOVA_QUERY_PARSER=llm`). It needs no account or API key and costs nothing per question, and it adds about 0.25 s. It handles phrasing the word rules get wrong:
+- "is the water bottle within arm's reach" → `water bottle`
+- "can I fit my couch through that doorway" → `doorway`
+
+If it fails or returns something unusable, the word rules are used instead. Locally the default is `rules`, which loads no model.
 
 What gets measured, in order:
 1. **An ROI from the app**, tightened to the object inside it by SAM 2.

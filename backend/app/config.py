@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     detector_min_score: float = 0.25
     segmenter: str = Field("", description="Segmenter key, e.g. 'sam2'. Refines boxes into object masks.")
     segmenter_model_id: str = "facebook/sam2.1-hiera-small"
+    query_parser: str = Field("rules", description="'rules' (word rules) or 'llm' (small local LLM).")
+    query_parser_model_id: str = "Qwen/Qwen2.5-1.5B-Instruct"
     max_center_mask_fraction: float = Field(
         0.5, description="A center-point mask larger than this share of the image is treated as background."
     )

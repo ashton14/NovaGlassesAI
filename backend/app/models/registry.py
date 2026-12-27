@@ -6,15 +6,17 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from app.config import Settings
-from app.models.base import DepthEstimator, Detector, Segmenter
+from app.models.base import DepthEstimator, Detector, QueryParser, Segmenter
 
 DepthFactory = Callable[[Settings], DepthEstimator]
 DetectorFactory = Callable[[Settings], Detector]
 SegmenterFactory = Callable[[Settings], Segmenter]
+ParserFactory = Callable[[Settings], QueryParser]
 
 DEPTH_BACKENDS: dict[str, DepthFactory] = {}
 DETECTORS: dict[str, DetectorFactory] = {}
 SEGMENTERS: dict[str, SegmenterFactory] = {}
+PARSERS: dict[str, ParserFactory] = {}
 
 
 def register_depth(name: str) -> Callable[[DepthFactory], DepthFactory]:
@@ -36,6 +38,14 @@ def register_detector(name: str) -> Callable[[DetectorFactory], DetectorFactory]
 def register_segmenter(name: str) -> Callable[[SegmenterFactory], SegmenterFactory]:
     def deco(factory: SegmenterFactory) -> SegmenterFactory:
         SEGMENTERS[name] = factory
+        return factory
+
+    return deco
+
+
+def register_parser(name: str) -> Callable[[ParserFactory], ParserFactory]:
+    def deco(factory: ParserFactory) -> ParserFactory:
+        PARSERS[name] = factory
         return factory
 
     return deco
@@ -72,6 +82,20 @@ def _sam2(settings: Settings) -> Segmenter:
     return Sam2Segmenter(settings.segmenter_model_id, settings.device)
 
 
+@register_parser("rules")
+def _rules(settings: Settings) -> QueryParser:
+    from app.services.query import RuleQueryParser
+
+    return RuleQueryParser()
+
+
+@register_parser("llm")
+def _llm(settings: Settings) -> QueryParser:
+    from app.models.parser_llm import LlmQueryParser
+
+    return LlmQueryParser(settings.query_parser_model_id, settings.device)
+
+
 def build_depth(settings: Settings) -> DepthEstimator:
     try:
         factory = DEPTH_BACKENDS[settings.depth_backend]
@@ -96,4 +120,12 @@ def build_segmenter(settings: Settings) -> Segmenter | None:
         factory = SEGMENTERS[settings.segmenter]
     except KeyError:
         raise ValueError(f"Unknown segmenter {settings.segmenter!r}; available: {sorted(SEGMENTERS)}") from None
+    return factory(settings)
+
+
+def build_parser(settings: Settings) -> QueryParser:
+    try:
+        factory = PARSERS[settings.query_parser]
+    except KeyError:
+        raise ValueError(f"Unknown query parser {settings.query_parser!r}; available: {sorted(PARSERS)}") from None
     return factory(settings)

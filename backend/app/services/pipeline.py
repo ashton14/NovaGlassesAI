@@ -19,12 +19,12 @@ import numpy as np
 from PIL import Image
 
 from app.config import Settings
-from app.models.base import DepthEstimator, Detection, Detector, Segmenter
+from app.models.base import DepthEstimator, Detection, Detector, ParsedQuery, QueryParser, Segmenter
 from app.schemas import AnalyzeResponse, DimensionsMeters, PipelineInfo
 from app.services import geometry
 from app.services.geometry import PixelBox
 from app.services.phrasing import M_TO_FT, build_answer
-from app.services.query import extract_side, extract_target
+from app.services.query import RuleQueryParser
 
 log = logging.getLogger(__name__)
 
@@ -48,10 +48,13 @@ class AnalysisPipeline:
         detectors: list[Detector],
         settings: Settings,
         segmenter: Segmenter | None = None,
+        parser: QueryParser | None = None,
     ):
         self.depth = depth
         self.detectors = detectors
         self.segmenter = segmenter
+        self.parser = parser or RuleQueryParser()
+        self._rules = RuleQueryParser()
         self.settings = settings
 
     @property
@@ -73,8 +76,9 @@ class AnalysisPipeline:
 
         # Validate the ROI before spending time on inference.
         roi_box = geometry.parse_roi(roi, width, height)
-        query = (target or "").strip() or extract_target(prompt)
-        chosen = self._choose_target(image, query, roi_box, extract_side(prompt))
+        parsed = self._parse(prompt)
+        query = (target or "").strip() or parsed.target
+        chosen = self._choose_target(image, query, roi_box, parsed.side)
         t_target = time.perf_counter()
 
         depth = self.depth.predict(image, focal_px)
@@ -122,6 +126,22 @@ class AnalysisPipeline:
                 latency_ms=latency_ms,
             ),
         )
+
+    # ------------------------------------------------------------------ question understanding
+
+    def _parse(self, prompt: str) -> ParsedQuery:
+        """Ask the configured parser; fall back to word rules if it fails or gives an unusable answer."""
+        if not isinstance(self.parser, RuleQueryParser):
+            t0 = time.perf_counter()
+            try:
+                parsed = self.parser.parse(prompt)
+            except Exception:
+                log.exception("Query parser failed; falling back to rules")
+                parsed = None
+            log.info("parser %r -> %s (%.0fms)", prompt, parsed, (time.perf_counter() - t0) * 1000)
+            if parsed is not None:
+                return parsed
+        return self._rules.parse(prompt)
 
     # ------------------------------------------------------------------ target selection
 

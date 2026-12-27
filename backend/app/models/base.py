@@ -43,6 +43,22 @@ class Detector(Protocol):
     def detect(self, image: Image.Image, query: str) -> list[Detection]: ...
 
 
+@dataclass
+class ParsedQuery:
+    target: str | None  # object phrase to look for, e.g. "red chair"; None = "that"/"this"/nothing named
+    side: str | None = None  # "left" | "right" | "top" | "bottom" | None
+
+
+@runtime_checkable
+class QueryParser(Protocol):
+    """Understands the user's question. Returns None if it can't, so the caller falls back to rules."""
+
+    name: str
+    model_id: str
+
+    def parse(self, prompt: str) -> ParsedQuery | None: ...
+
+
 @runtime_checkable
 class Segmenter(Protocol):
     """Promptable segmenter: returns an (H, W) bool mask for the object at ``box`` or ``point``, or None."""
