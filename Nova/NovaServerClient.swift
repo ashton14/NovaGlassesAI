@@ -6,17 +6,21 @@ import Foundation
 /// - `POST /analyze` — multipart (`image`, `prompt`, optional `fov_deg`, `roi_json`),
 ///   `Authorization: Bearer <key>`.
 ///
-/// The server scales to zero, so the first request after idle can take 30–90 s
-/// while a GPU spins up; requests allow 120 s.
+/// The server scales to zero, so the first request after ~5 min idle can take
+/// 15–60 s while it starts (then ~1 s). Requests allow 90 s and retry once on timeout.
+/// Call `health()` early (app open / glasses connect) to wake it up.
 nonisolated struct NovaServerClient: SpatialAnalyzing {
     static let defaultBaseURL = "https://ashton14--nova-glasses-server-fastapi-app.us-east.modal.run"
-    static let requestTimeout: TimeInterval = 120
+    static let requestTimeout: TimeInterval = 90
+    /// Longest side of uploaded photos — the depth model works at low resolution anyway.
+    static let maxImageLongEdge: CGFloat = 1600
 
     let baseURL: URL
     let apiKey: String
     private let session: URLSession
 
-    init(baseURLString: String, apiKey: String = Secrets.novaAPIKey) throws(NovaServerError) {
+    /// - Parameter session: Inject a custom session (e.g. a stubbed one in tests).
+    init(baseURLString: String, apiKey: String = Secrets.novaAPIKey, session: URLSession? = nil) throws(NovaServerError) {
         // Accept a pasted ".../analyze" URL too.
         var trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         for suffix in ["/analyze", "/health", "/"] where trimmed.hasSuffix(suffix) {
@@ -28,11 +32,15 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         self.baseURL = url
         self.apiKey = apiKey
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = Self.requestTimeout
-        config.timeoutIntervalForResource = Self.requestTimeout + 30
-        config.waitsForConnectivity = false
-        self.session = URLSession(configuration: config)
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = Self.requestTimeout
+            config.timeoutIntervalForResource = Self.requestTimeout + 30
+            config.waitsForConnectivity = false
+            self.session = URLSession(configuration: config)
+        }
     }
 
     // MARK: Models
@@ -41,13 +49,27 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let status: String
         let depthModel: String?
         let device: String?
-        let detectorsEnabled: Bool?
+        /// Names of enabled object detectors (empty when none).
+        let detectorsEnabled: [String]
 
         enum CodingKeys: String, CodingKey {
             case status
             case depthModel = "depth_model"
             case device
             case detectorsEnabled = "detectors_enabled"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            status = try c.decode(String.self, forKey: .status)
+            depthModel = try c.decodeIfPresent(String.self, forKey: .depthModel)
+            device = try c.decodeIfPresent(String.self, forKey: .device)
+            // Tolerate an older boolean form of this field.
+            if let names = try? c.decodeIfPresent([String].self, forKey: .detectorsEnabled) {
+                detectorsEnabled = names
+            } else {
+                detectorsEnabled = []
+            }
         }
     }
 
@@ -113,7 +135,7 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         }
     }
 
-    func analyze(image jpeg: Data, prompt: String, fovDeg: Double? = nil, roi: ROI? = nil) async throws(NovaServerError) -> AnalyzeResponse {
+    func analyze(image jpeg: Data, prompt: String, roi: ROI? = nil, fovDeg: Double? = nil) async throws(NovaServerError) -> AnalyzeResponse {
         guard !apiKey.isEmpty, apiKey != Secrets.placeholder else { throw .missingAPIKey }
 
         var form = MultipartForm()
@@ -134,7 +156,14 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = form.finalize()
 
-        let data = try await send(request)
+        // Cold starts can exceed the timeout; one retry usually lands on a warm server.
+        let data: Data
+        do {
+            data = try await send(request)
+        } catch .timedOut {
+            print("Nova server: /analyze timed out, retrying once")
+            data = try await send(request)
+        }
         do {
             return try JSONDecoder().decode(AnalyzeResponse.self, from: data)
         } catch {
@@ -145,7 +174,13 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
     // MARK: SpatialAnalyzing
 
     func analyze(_ query: SpatialQuery) async throws -> SpatialAnswer {
-        let response = try await analyze(image: query.imageJPEG, prompt: query.question)
+        // The server answers in metric when the prompt mentions meters.
+        var prompt = query.question
+        let lower = prompt.lowercased()
+        if query.units == .metric, !lower.contains("meter"), !lower.contains("metre"), !lower.contains("cm") {
+            prompt += " (in meters)"
+        }
+        let response = try await analyze(image: query.imageJPEG, prompt: prompt)
 
         var measurements: [SpatialMeasurement] = []
         if let meters = response.distanceMeters ?? response.distanceFeet.map({ $0 * 0.3048 }) {
@@ -194,6 +229,7 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         guard let http = response as? HTTPURLResponse else { throw .unreadableResponse }
         guard (200..<300).contains(http.statusCode) else {
             let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.detail
+            print("Nova server: HTTP \(http.statusCode) from \(request.url?.path() ?? "?"): \(detail ?? "no detail")")
             throw NovaServerError(status: http.statusCode, detail: detail)
         }
         return data
@@ -250,20 +286,11 @@ nonisolated enum NovaServerError: LocalizedError, Sendable {
         }
     }
 
-    /// Short version spoken through the glasses.
+    /// Spoken through the glasses — kept short; details go to the screen and log.
     var spokenText: String {
         switch self {
-        case .invalidURL, .missingAPIKey: "Nova isn't set up to reach the server yet."
-        case .unauthorized: "The server rejected my key."
-        case .tooLarge: "That photo was too large."
-        case .unsupportedImage: "The server couldn't use that photo."
-        case .badRequest, .invalidParameters, .unreadableResponse: "Something went wrong reading that photo."
-        case .modelUnavailable: "The depth model isn't available right now. Try again in a minute."
-        case .http: "The server had a problem. Try again."
-        case .timedOut: "The server took too long. Try again."
-        case .offline: "I'm offline right now."
-        case .cancelled: "Cancelled."
-        case .network: "I couldn't reach the server."
+        case .offline: "Sorry, I'm offline right now."
+        default: "Sorry, I couldn't measure that."
         }
     }
 

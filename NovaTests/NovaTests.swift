@@ -1,0 +1,350 @@
+import Foundation
+import Testing
+import UIKit
+@testable import Nova
+
+// End-to-end checks for Nova's pipeline without a live server:
+// latest photo → resize → multipart POST /analyze (stubbed) → decode → spoken answer.
+
+// MARK: - Stub server
+
+/// Intercepts every request made through `StubServer.session` and answers it
+/// with the current `handler`. Tests using it are serialized.
+final class StubServer: URLProtocol, @unchecked Sendable {
+    struct Reply: Sendable {
+        var status = 200
+        var json = "{}"
+        var delay: Duration = .zero
+    }
+
+    nonisolated(unsafe) static var reply = Reply()
+    nonisolated(unsafe) static var lastRequest: URLRequest?
+    nonisolated(unsafe) static var lastBody = Data()
+    nonisolated(unsafe) static var requestCount = 0
+    nonisolated(unsafe) static var failFirstWithTimeout = false
+
+    static var session: URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubServer.self]
+        return URLSession(configuration: config)
+    }
+
+    static func reset(_ reply: Reply = Reply()) {
+        self.reply = reply
+        lastRequest = nil
+        lastBody = Data()
+        requestCount = 0
+        failFirstWithTimeout = false
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lastRequest = request
+        Self.lastBody = Self.readBody(of: request)
+        Self.requestCount += 1
+        if Self.failFirstWithTimeout, Self.requestCount == 1 {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        let reply = Self.reply
+        let seconds = Double(reply.delay.components.seconds) + Double(reply.delay.components.attoseconds) / 1e18
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { [self] in
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(reply.json.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+
+    /// URLSession moves `httpBody` into a stream before it reaches a URLProtocol.
+    private static func readBody(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+}
+
+// MARK: - Fixtures
+
+enum Fixtures {
+    static let baseURL = "https://nova.example.test"
+    static let apiKey = "test-key-123"
+
+    static let ladderJSON = """
+    {
+      "answer": "The ladder is about 3.7 m (12 ft) away.",
+      "spoken_answer": "The ladder is about twelve feet away.",
+      "distance_meters": 3.66,
+      "distance_feet": 12.0,
+      "estimated_dimensions_meters": {"width": 0.5, "height": 2.4},
+      "confidence_note": "Estimate is within about 10 percent.",
+      "pipeline": {"depth_model": "depth-pro", "detector_model": "owlv2", "latency_ms": 840}
+    }
+    """
+
+    /// A large JPEG, like a full-resolution phone photo.
+    static func photo(width: CGFloat = 4032, height: CGFloat = 3024) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+            .jpegData(withCompressionQuality: 0.9) { context in
+                UIColor.systemTeal.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            }
+    }
+
+    static func client() throws -> NovaServerClient {
+        try NovaServerClient(baseURLString: baseURL + "/analyze", apiKey: apiKey, session: StubServer.session)
+    }
+}
+
+/// Every suite that talks to `StubServer` is nested here so they never run in
+/// parallel (they share the stub's canned reply).
+@Suite("Stubbed server", .serialized)
+struct StubbedServerTests {}
+
+// MARK: - Server client
+
+extension StubbedServerTests {
+@Suite("Nova server client")
+struct NovaServerClientTests {
+
+    @Test("Upload is multipart with the photo, prompt and Bearer key")
+    func requestFormat() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let jpeg = Fixtures.photo(width: 64, height: 48)
+
+        _ = try await Fixtures.client().analyze(image: jpeg, prompt: "how far is that ladder")
+
+        let request = try #require(StubServer.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.absoluteString == "https://nova.example.test/analyze")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(Fixtures.apiKey)")
+        let contentType = try #require(request.value(forHTTPHeaderField: "Content-Type"))
+        #expect(contentType.hasPrefix("multipart/form-data; boundary="))
+
+        let body = String(decoding: StubServer.lastBody, as: UTF8.self)
+        #expect(body.contains(#"name="image"; filename="photo.jpg""#))
+        #expect(body.contains("Content-Type: image/jpeg"))
+        #expect(body.contains(#"name="prompt""#))
+        #expect(body.contains("how far is that ladder"))
+        #expect(!body.contains("fov_deg"), "fov_deg is omitted when unknown")
+        #expect(StubServer.lastBody.count > jpeg.count, "Photo bytes are in the body")
+    }
+
+    @Test("Response decodes into a spoken answer and measurements")
+    func decodesResponse() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let query = SpatialQuery(imageJPEG: Fixtures.photo(width: 64, height: 48), question: "how far is that ladder",
+                                 intent: .distance, units: .imperial, imageWidth: 64, imageHeight: 48)
+
+        let answer = try await Fixtures.client().analyze(query)
+
+        #expect(answer.spokenText == "The ladder is about twelve feet away.")
+        #expect(answer.displayText == "The ladder is about 3.7 m (12 ft) away.")
+        #expect(answer.confidenceNote == "Estimate is within about 10 percent.")
+        #expect(answer.measurements.first?.kind == .distance)
+        #expect(answer.measurements.first?.meters == 3.66)
+        #expect(answer.measurements.contains { $0.kind == .height && $0.meters == 2.4 })
+    }
+
+    @Test("Health check decodes", arguments: [
+        (#"[]"#, [String]()),
+        (#"["owlv2"]"#, ["owlv2"]),
+        ("false", [String]()),   // older boolean form is tolerated
+    ])
+    func health(detectorsJSON: String, expected: [String]) async throws {
+        StubServer.reset(.init(json: #"{"status":"ok","depth_model":"depth-pro","device":"cuda","detectors_enabled":\#(detectorsJSON)}"#))
+        let health = try await Fixtures.client().health()
+        #expect(health.status == "ok")
+        #expect(health.depthModel == "depth-pro")
+        #expect(health.detectorsEnabled == expected)
+        #expect(StubServer.lastRequest?.value(forHTTPHeaderField: "Authorization") == nil, "/health needs no auth")
+    }
+
+    @Test("Server errors map to friendly messages", arguments: [
+        (400, "couldn't read that request"),
+        (401, "rejected Nova's API key"),
+        (413, "too large"),
+        (415, "JPEG or PNG"),
+        (422, "photo settings"),
+        (503, "unavailable right now"),
+        (500, "Server error (500)"),
+    ])
+    func errorMapping(status: Int, expected: String) async throws {
+        StubServer.reset(.init(status: status, json: #"{"detail":"nope"}"#))
+        do {
+            _ = try await Fixtures.client().analyze(image: Data([0xFF, 0xD8]), prompt: "x")
+            Issue.record("Expected an error for HTTP \(status)")
+        } catch {
+            let serverError = try #require(error as? NovaServerError)
+            let message = try #require(serverError.errorDescription)
+            #expect(message.contains(expected), "\(status): \(message)")
+            #expect(!serverError.spokenText.isEmpty)
+        }
+    }
+
+    @Test("Metric units ask the server for meters")
+    func metricPrompt() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let query = SpatialQuery(imageJPEG: Data([0xFF, 0xD8]), question: "how far is that",
+                                 intent: .distance, units: .metric, imageWidth: nil, imageHeight: nil)
+        _ = try await Fixtures.client().analyze(query)
+        let body = String(decoding: StubServer.lastBody, as: UTF8.self)
+        #expect(body.contains("how far is that (in meters)"))
+    }
+
+    @Test("A timed-out request is retried once")
+    func retriesTimeout() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        StubServer.failFirstWithTimeout = true
+        let response = try await Fixtures.client().analyze(image: Data([0xFF, 0xD8]), prompt: "x")
+        #expect(response.distanceMeters == 3.66)
+        #expect(StubServer.requestCount == 2)
+    }
+
+    @Test("Missing API key fails before any network call")
+    func missingKey() async throws {
+        StubServer.reset()
+        let client = try NovaServerClient(baseURLString: Fixtures.baseURL, apiKey: Secrets.placeholder, session: StubServer.session)
+        await #expect(throws: NovaServerError.self) {
+            _ = try await client.analyze(image: Data(), prompt: "x")
+        }
+        #expect(StubServer.lastRequest == nil)
+    }
+
+    @Test("Server address accepts pasted /analyze and trailing slashes")
+    func urlNormalization() throws {
+        for input in ["https://a.example/analyze", "https://a.example/", " https://a.example ", "https://a.example/health"] {
+            let client = try NovaServerClient(baseURLString: input, apiKey: "k")
+            #expect(client.baseURL.absoluteString == "https://a.example", "\(input)")
+        }
+        #expect(throws: NovaServerError.self) { try NovaServerClient(baseURLString: "not a url", apiKey: "k") }
+    }
+}
+
+}
+
+// MARK: - Image preparation
+
+@Suite("Image preparation")
+struct ImagePreparerTests {
+    @Test("Full-size photos are downscaled to a 1600 px long side")
+    func downscales() async throws {
+        let prepared = try await ImagePreparer.prepareForUpload(Fixtures.photo(), maxLongEdge: NovaServerClient.maxImageLongEdge)
+        #expect(max(prepared.width, prepared.height) == 1600)
+        #expect(prepared.width == 1600 && prepared.height == 1200)
+        #expect(UIImage(data: prepared.data) != nil)
+    }
+
+    @Test("Small photos are not upscaled")
+    func keepsSmall() async throws {
+        let prepared = try await ImagePreparer.prepareForUpload(Fixtures.photo(width: 800, height: 600), maxLongEdge: 2048)
+        #expect(prepared.width == 800 && prepared.height == 600)
+    }
+}
+
+// MARK: - Full pipeline
+
+extension StubbedServerTests {
+@Suite("Nova end to end")
+@MainActor
+struct NovaPipelineTests {
+    /// A model wired to the stub server and a fake "latest camera photo".
+    private func makeModel() throws -> NovaModel {
+        let model = NovaModel(glasses: GlassesManager())
+        model.analyzerOverride = try Fixtures.client()
+        model.latestPhotoProvider = { Fixtures.photo() }
+        model.photoSource = .latestPhoto
+        model.setTestPhoto(nil)
+        return model
+    }
+
+    @Test("Latest photo → server → answer is shown and spoken")
+    func latestPhotoToSpokenAnswer() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let model = try makeModel()
+
+        await model.ask("Nova, how far away is that ladder?")
+
+        // Upload: the resized photo and the cleaned-up question reached the server.
+        let body = String(decoding: StubServer.lastBody, as: UTF8.self)
+        #expect(body.contains("how far away is that ladder"))
+        #expect(body.contains(#"filename="photo.jpg""#))
+
+        // Result on screen.
+        let result = try #require(model.lastResult)
+        #expect(model.errorMessage == nil)
+        #expect(result.isPractice == false)
+        #expect(result.answer.displayText == "The ladder is about 3.7 m (12 ft) away.")
+        #expect(result.image.map { max($0.size.width, $0.size.height) } == 1600)
+        #expect(model.history.count == 1)
+        #expect(model.phase == .idle)
+
+        // Spoken answer (through whatever audio route is active — the glasses when connected).
+        #expect(result.spokenText == "The ladder is about twelve feet away.")
+        #expect(model.speech.lastSpokenText == "The ladder is about twelve feet away.")
+        model.speech.stop()
+    }
+
+    @Test("Slow (cold-start) server shows “Waking up the server…”")
+    func wakingServerNotice() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON, delay: .seconds(2)))
+        let model = try makeModel()
+        model.wakeNoticeDelay = .milliseconds(500)
+
+        let ask = Task { await model.ask("how tall is that door") }
+        try await Task.sleep(for: .seconds(1))
+        #expect(model.phase == .wakingServer)
+        #expect(model.phase.label == "Waking up the server…")
+        #expect(model.speech.lastSpokenText == "One moment...")
+
+        await ask.value
+        #expect(model.phase == .idle)
+        #expect(model.lastResult != nil)
+        model.speech.stop()
+    }
+
+    @Test("Server errors are shown and spoken")
+    func serverErrorIsSpoken() async throws {
+        StubServer.reset(.init(status: 503, json: #"{"detail":"model loading"}"#))
+        let model = try makeModel()
+
+        await model.ask("how far is that tree")
+
+        #expect(model.lastResult == nil)
+        #expect(model.errorMessage?.contains("unavailable") == true)
+        #expect(model.speech.lastSpokenText == "Sorry, I couldn't measure that.")
+        model.speech.stop()
+    }
+
+    @Test("No recent photo tells the user to take one")
+    func noRecentPhoto() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let model = try makeModel()
+        model.latestPhotoProvider = { throw PhotoLibrarySource.SourceError.noRecentPhoto }
+
+        await model.ask("how far is that")
+
+        #expect(StubServer.lastRequest == nil, "Nothing is uploaded without a photo")
+        #expect(model.speech.lastSpokenText == PhotoLibrarySource.SourceError.noRecentPhoto.spokenText)
+        model.speech.stop()
+    }
+}
+}

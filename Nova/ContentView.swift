@@ -9,7 +9,9 @@ struct ContentView: View {
     @State private var showingGlasses = false
     @State private var showingSettings = false
     @State private var pickedPhoto: PhotosPickerItem?
+    @State private var showingCamera = false
     @FocusState private var questionFocused: Bool
+    @Environment(\.scenePhase) private var scenePhase
 
     private var glasses: GlassesManager { model.glasses }
     private var dictation: DictationService { model.dictation }
@@ -71,6 +73,22 @@ struct ContentView: View {
             .sheet(isPresented: $showingSettings) {
                 SettingsSheet(model: model)
             }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                if phase == .active { model.warmUpServer() }
+            }
+            .onChange(of: glasses.connection) { _, connection in
+                if connection == .connected { model.warmUpServer() }
+            }
+            .fullScreenCover(isPresented: $showingCamera) {
+                CameraCaptureView { data in
+                    showingCamera = false
+                    if let data {
+                        pickedPhoto = nil
+                        model.setTestPhoto(data)
+                    }
+                }
+                .ignoresSafeArea()
+            }
             .onChange(of: pickedPhoto) { _, item in
                 Task { await loadPickedPhoto(item) }
             }
@@ -118,13 +136,26 @@ struct ContentView: View {
 
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
+                    if CameraCaptureView.isAvailable {
+                        Button {
+                            showingCamera = true
+                        } label: {
+                            Image(systemName: "camera")
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .disabled(model.phase != .idle)
+                        .accessibilityLabel("Take a photo")
+                    }
+
                     let pickerIcon = model.usesTestPhoto ? "photo.fill" : "photo"
                     PhotosPicker(selection: $pickedPhoto, matching: .images) {
                         Image(systemName: pickerIcon)
                             .frame(width: 44, height: 44)
                     }
                     .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel("Use a test photo")
+                    .accessibilityLabel("Choose a photo")
 
                     HStack(spacing: 4) {
                         TextField("Ask Nova…", text: $model.question, axis: .vertical)
@@ -163,7 +194,7 @@ struct ContentView: View {
             }
 
             if !model.canMeasure, model.phase == .idle {
-                Text("The glasses camera isn't available. Pick a test photo, or change Photo Source in Settings.")
+                Text("The glasses camera isn't available. Take or choose a photo, or change Photo Source in Settings.")
                     .multilineTextAlignment(.center)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -462,14 +493,14 @@ private struct TestPhotoChip: View {
                 .frame(width: 32, height: 32)
                 .clipShape(.rect(cornerRadius: 8))
                 .accessibilityHidden(true)
-            Text("Using test photo")
+            Text("Using this photo")
                 .font(.subheadline.weight(.medium))
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Remove test photo")
+            .accessibilityLabel("Remove photo")
         }
         .padding(.leading, 6)
         .padding(.trailing, 12)

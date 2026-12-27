@@ -79,6 +79,17 @@ final class NovaModel {
 
     @ObservationIgnored private var launchTask: Task<Void, Never>?
 
+    // Test seams — production code leaves these at their defaults.
+    /// Overrides the practice/real analyzer choice.
+    @ObservationIgnored var analyzerOverride: (any SpatialAnalyzing)?
+    /// Supplies the "latest photo" (defaults to the photo library).
+    @ObservationIgnored var latestPhotoProvider: @Sendable () async throws -> Data = {
+        try await PhotoLibrarySource.latestPhoto()
+    }
+    /// How long a request runs before Nova announces the server is waking up.
+    @ObservationIgnored var wakeNoticeDelay: Duration = .seconds(3)
+    @ObservationIgnored private var lastWarmUp: ContinuousClock.Instant?
+
     init(glasses: GlassesManager, speech: SpeechService = SpeechService(), dictation: DictationService = DictationService()) {
         self.glasses = glasses
         self.speech = speech
@@ -215,10 +226,12 @@ final class NovaModel {
             return
         }
         let intent = QueryIntent.parse(cleaned)
+        let isPracticeRun = analyzerOverride == nil && useMockServer
 
         let analyzer: any SpatialAnalyzing
         do {
-            analyzer = useMockServer ? MockSpatialService() : try NovaServerClient(baseURLString: serverURL)
+            analyzer = try analyzerOverride
+                ?? (useMockServer ? MockSpatialService() : NovaServerClient(baseURLString: serverURL))
         } catch {
             errorMessage = error.localizedDescription
             return
@@ -233,7 +246,7 @@ final class NovaModel {
                 switch photoSource {
                 case .latestPhoto:
                     phase = .findingPhoto
-                    rawJPEG = try await PhotoLibrarySource.latestPhoto()
+                    rawJPEG = try await latestPhotoProvider()
                     print("Nova: using latest library photo (\(rawJPEG.count / 1024) KB)")
                 case .glassesCamera:
                     phase = .capturing
@@ -243,16 +256,16 @@ final class NovaModel {
             }
             let prepared = try await ImagePreparer.prepareForUpload(
                 rawJPEG,
-                maxLongEdge: useMockServer ? 1024 : 2048
+                maxLongEdge: isPracticeRun ? 1024 : NovaServerClient.maxImageLongEdge
             )
 
             phase = .measuring
             // The server scales to zero; if it's slow, it's probably starting a GPU.
-            let wakeNotice = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(5))
+            let wakeNotice = Task { [weak self, wakeNoticeDelay] in
+                try? await Task.sleep(for: wakeNoticeDelay)
                 guard !Task.isCancelled, let self, self.phase == .measuring else { return }
                 self.phase = .wakingServer
-                self.speech.speak("One moment, waking up the server.")
+                self.speech.speak("One moment...")
             }
             defer { wakeNotice.cancel() }
             let answer = try await analyzer.analyze(SpatialQuery(
@@ -272,7 +285,7 @@ final class NovaModel {
                 spokenText: sentence,
                 image: UIImage(data: prepared.data),
                 date: .now,
-                isPractice: useMockServer
+                isPractice: isPracticeRun
             )
             lastResult = result
             history.insert(result, at: 0)
@@ -296,6 +309,26 @@ final class NovaModel {
                 speech.speak(serverError.spokenText)
             } else {
                 speech.speak("Sorry, I couldn't measure that.")
+            }
+        }
+    }
+
+    // MARK: Server warm-up
+
+    /// Fire-and-forget `GET /health` so a sleeping server starts before the first
+    /// real question. Called on app open / foreground and when the glasses connect.
+    func warmUpServer() {
+        guard !useMockServer else { return }
+        // At most once a minute.
+        if let lastWarmUp, ContinuousClock.now - lastWarmUp < .seconds(60) { return }
+        lastWarmUp = .now
+        let url = serverURL
+        Task.detached {
+            do {
+                let health = try await NovaServerClient(baseURLString: url).health()
+                print("Nova server: warm (\(health.status), \(health.depthModel ?? "?") on \(health.device ?? "?"))")
+            } catch {
+                print("Nova server: warm-up failed: \(error.localizedDescription)")
             }
         }
     }
