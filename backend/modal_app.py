@@ -28,6 +28,7 @@ image = (
     .pip_install("torch==2.5.1", "torchvision==0.20.1")
     .pip_install_from_requirements("requirements.txt")
     .pip_install("depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3")
+    .pip_install("addict")  # imported by depth_anything_3 but not declared in its dependencies
     .env(
         {
             "HF_HOME": f"{CACHE_DIR}/huggingface",
@@ -71,3 +72,67 @@ def download_model():
     depth = build_depth(Settings(_env_file=None))
     model_cache.commit()
     print(f"Cached {depth.model_id} on {depth.device}")
+
+
+SAMPLE_IMAGE_URL = "http://images.cocodataset.org/val2017/000000039769.jpg"  # two cats on a couch
+
+
+@app.function(image=image, gpu=GPU, volumes={CACHE_DIR: model_cache}, timeout=900)
+def selftest(image_url: str = SAMPLE_IMAGE_URL, fov_deg: float = 60.0):
+    """Run the full pipeline on a real photo on the GPU: `modal run modal_app.py::selftest`."""
+    import io
+    import json
+    import time
+    import urllib.request
+
+    import numpy as np
+    from PIL import Image
+
+    from app.config import Settings
+    from app.models.registry import build_depth
+    from app.services.pipeline import AnalysisPipeline
+
+    settings = Settings(_env_file=None)
+    t0 = time.perf_counter()
+    depth = build_depth(settings)
+    model_cache.commit()
+    print(f"model {depth.model_id} loaded on {depth.device} in {time.perf_counter() - t0:.1f}s", flush=True)
+
+    img = Image.open(io.BytesIO(urllib.request.urlopen(image_url, timeout=30).read())).convert("RGB")
+    pipeline = AnalysisPipeline(depth, [], settings)
+    for label, roi in (("center", None), ("left cat", {"x": 0.0, "y": 0.1, "w": 0.5, "h": 0.8})):
+        for run in ("cold", "warm"):
+            result = pipeline.run(img, "How far away is that?", fov_deg, roi)
+            print(f"[{label} / {run}] {json.dumps(result.model_dump())}", flush=True)
+
+    from app.services.geometry import focal_from_hfov
+
+    d = depth.predict(img, focal_from_hfov(img.width, fov_deg)).depth_m
+    print(f"depth map {d.shape} min={np.nanmin(d):.2f} median={np.nanmedian(d):.2f} max={np.nanmax(d):.2f} m")
+
+
+@app.function(image=image, timeout=600)
+def check_install():
+    """CPU-only diagnostic: import DA3 and report any undeclared dependencies it needs."""
+    import importlib
+    import subprocess
+    import sys
+
+    pip_name = {"cv2": "opencv-python-headless", "PIL": "pillow", "sklearn": "scikit-learn", "yaml": "pyyaml"}
+    added: list[str] = []
+    for _ in range(20):
+        for mod in [m for m in sys.modules if m.startswith("depth_anything_3")]:
+            del sys.modules[mod]
+        importlib.invalidate_caches()
+        try:
+            from depth_anything_3.api import DepthAnything3  # noqa: F401
+        except ModuleNotFoundError as exc:
+            top = exc.name.split(".")[0]
+            print(f"missing {exc.name} -> pip install {pip_name.get(top, top)}", flush=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", pip_name.get(top, top)], check=True)
+            added.append(pip_name.get(top, top))
+        else:
+            print(f"IMPORT OK; missing packages: {added}", flush=True)
+            return added
+    print(f"gave up; missing so far: {added}")
+    return added
