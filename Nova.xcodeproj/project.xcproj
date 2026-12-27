@@ -24,11 +24,11 @@
       "kind": "folder",
       "path": "Nova",
       "target-membership": [
-        "MyApp",
+        "Nova",
       ],
       "membership-exceptions": [
         {
-          "target": "MyApp",
+          "target": "Nova",
           "exclusions": [
             "Info.plist",
           ],
@@ -47,7 +47,7 @@
   ],
   "targets": [
     {
-      "name": "MyApp",
+      "name": "Nova",
       "id": "000000000000000100000000",
       "product": "Products/Nova.app",
       "product-type": "application",
@@ -68,6 +68,7 @@
         },
       ],
       "build-settings": {
+        "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
         "CODE_SIGN_ENTITLEMENTS": "Nova/Nova.entitlements",
         "CODE_SIGN_STYLE": "Automatic",
