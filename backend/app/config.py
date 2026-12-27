@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     # --- Detectors / segmenters (optional registry keys) -------------------
     detectors: str = Field("", description="Comma-separated detector keys, e.g. 'grounding_dino'.")
     detector_model_id: str = "IDEA-Research/grounding-dino-base"
-    detector_min_score: float = 0.3
+    detector_min_score: float = 0.25
     segmenter: str = Field("", description="Segmenter key, e.g. 'sam2'. Refines boxes into object masks.")
     segmenter_model_id: str = "facebook/sam2.1-hiera-small"
     max_center_mask_fraction: float = Field(
