@@ -1,0 +1,7 @@
+# Model runtime. Install torch for your platform first (CUDA wheels: https://pytorch.org/get-started/locally/).
+-r requirements.txt
+torch>=2.2
+torchvision
+depth-anything-3
+# If depth-anything-3 is not available from your index, install from source instead:
+#   pip install "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3"

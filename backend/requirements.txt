@@ -1,0 +1,9 @@
+# Core API (enough to run tests and the mock depth backend)
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pydantic>=2.6
+pydantic-settings>=2.2
+python-dotenv>=1.0
+pillow>=10.2
+numpy>=1.26

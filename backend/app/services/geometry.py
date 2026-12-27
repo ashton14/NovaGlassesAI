@@ -1,0 +1,140 @@
+"""Camera geometry helpers: focal length, regions of interest, robust region depth, metric size."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from app.errors import InvalidInputError
+
+MIN_VALID_PIXELS = 16
+
+
+@dataclass(frozen=True)
+class PixelBox:
+    x0: int
+    y0: int
+    x1: int  # exclusive
+    y1: int  # exclusive
+
+    @property
+    def width(self) -> int:
+        return self.x1 - self.x0
+
+    @property
+    def height(self) -> int:
+        return self.y1 - self.y0
+
+
+@dataclass(frozen=True)
+class RegionDepth:
+    median_m: float
+    p10_m: float
+    p90_m: float
+    valid_fraction: float
+
+    @property
+    def spread_ratio(self) -> float:
+        return (self.p90_m - self.p10_m) / self.median_m if self.median_m > 0 else math.inf
+
+
+def focal_from_hfov(width_px: int, hfov_deg: float) -> float:
+    if not 1.0 <= hfov_deg <= 179.0:
+        raise InvalidInputError(f"fov_deg must be between 1 and 179 degrees, got {hfov_deg}.")
+    return (width_px / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
+
+
+def center_box(width: int, height: int, fraction: float) -> PixelBox:
+    bw = max(1, round(width * fraction))
+    bh = max(1, round(height * fraction))
+    x0 = (width - bw) // 2
+    y0 = (height - bh) // 2
+    return PixelBox(x0, y0, x0 + bw, y0 + bh)
+
+
+def load_roi_json(roi_json: str | None) -> dict[str, Any] | None:
+    if roi_json is None or not roi_json.strip():
+        return None
+    try:
+        roi = json.loads(roi_json)
+    except json.JSONDecodeError as exc:
+        raise InvalidInputError(f"roi_json is not valid JSON: {exc.msg}.") from None
+    if roi is None:
+        return None
+    if not isinstance(roi, dict):
+        raise InvalidInputError('roi_json must be an object like {"x":0.4,"y":0.4,"w":0.2,"h":0.2}.')
+    return roi
+
+
+def parse_roi(roi: dict[str, Any] | None, width: int, height: int) -> PixelBox | None:
+    """Convert an ROI dict ({x, y, w, h}, top-left origin) into a clamped pixel box.
+
+    Values are normalized (0-1) unless ``"units": "px"`` is given or any value exceeds 1.
+    """
+    if roi is None:
+        return None
+    try:
+        x, y, w, h = (float(roi[k]) for k in ("x", "y", "w", "h"))
+    except KeyError as exc:
+        raise InvalidInputError(f"ROI is missing key {exc.args[0]!r}; expected x, y, w, h.") from None
+    except (TypeError, ValueError):
+        raise InvalidInputError("ROI values x, y, w, h must be numbers.") from None
+    if not all(math.isfinite(v) for v in (x, y, w, h)):
+        raise InvalidInputError("ROI values must be finite.")
+    if w <= 0 or h <= 0:
+        raise InvalidInputError("ROI w and h must be positive.")
+
+    units = str(roi.get("units", "")).lower()
+    if units not in ("", "px", "norm", "normalized"):
+        raise InvalidInputError("ROI units must be 'px' or 'norm'.")
+    is_px = units == "px" or (units == "" and max(x, y, w, h) > 1.0)
+    if not is_px:
+        x, w = x * width, w * width
+        y, h = y * height, h * height
+
+    x0 = max(0, min(width, math.floor(x)))
+    y0 = max(0, min(height, math.floor(y)))
+    x1 = max(0, min(width, math.ceil(x + w)))
+    y1 = max(0, min(height, math.ceil(y + h)))
+    if x1 - x0 < 1 or y1 - y0 < 1:
+        raise InvalidInputError("ROI lies outside the image.")
+    return PixelBox(x0, y0, x1, y1)
+
+
+def box_from_xyxy(box: tuple[float, float, float, float], width: int, height: int) -> PixelBox | None:
+    x0, y0, x1, y1 = box
+    pb = PixelBox(
+        max(0, math.floor(x0)), max(0, math.floor(y0)), min(width, math.ceil(x1)), min(height, math.ceil(y1))
+    )
+    return pb if pb.width >= 1 and pb.height >= 1 else None
+
+
+def mask_bbox(mask: np.ndarray) -> PixelBox | None:
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    return PixelBox(int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+
+def region_depth(depth_m: np.ndarray, box: PixelBox, mask: np.ndarray | None = None) -> RegionDepth | None:
+    """Robust depth of a region: median of the 10th-90th percentile band of valid pixels."""
+    patch = depth_m[box.y0 : box.y1, box.x0 : box.x1]
+    if mask is not None:
+        patch = patch[mask[box.y0 : box.y1, box.x0 : box.x1].astype(bool)]
+    total = patch.size
+    values = patch[np.isfinite(patch) & (patch > 0)].ravel()
+    if values.size < min(MIN_VALID_PIXELS, max(1, total)):
+        return None
+    p10, p90 = np.percentile(values, [10, 90])
+    band = values[(values >= p10) & (values <= p90)]
+    median = float(np.median(band if band.size else values))
+    return RegionDepth(median, float(p10), float(p90), values.size / total)
+
+
+def metric_size(box: PixelBox, distance_m: float, focal_px: float) -> tuple[float, float]:
+    """Pinhole back-projection of a box at a single depth (square pixels, fx == fy)."""
+    return box.width * distance_m / focal_px, box.height * distance_m / focal_px

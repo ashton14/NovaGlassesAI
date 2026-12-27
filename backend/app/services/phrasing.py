@@ -1,0 +1,147 @@
+"""Turn measurements into short display text and text-to-speech friendly text."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+M_TO_FT = 3.28084
+M_TO_IN = 39.3701
+
+_ONES = (
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+    "fourteen fifteen sixteen seventeen eighteen nineteen"
+).split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+_METRIC_RE = re.compile(r"\b(meters?|metres?|metric|cm|centimet(?:er|re)s?|mm)\b", re.IGNORECASE)
+
+
+def int_to_words(n: int) -> str:
+    if n < 0:
+        return "minus " + int_to_words(-n)
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        tens, ones = divmod(n, 10)
+        return _TENS[tens] + (f"-{_ONES[ones]}" if ones else "")
+    if n < 1000:
+        hundreds, rest = divmod(n, 100)
+        return f"{_ONES[hundreds]} hundred" + (f" {int_to_words(rest)}" if rest else "")
+    thousands, rest = divmod(n, 1000)
+    return f"{int_to_words(thousands)} thousand" + (f" {int_to_words(rest)}" if rest else "")
+
+
+def number_to_words(x: float) -> str:
+    """Speak a number with at most one decimal: 6.5 -> 'six and a half', 1.8 -> 'one point eight'."""
+    tenths = round(x * 10)
+    whole, frac = divmod(tenths, 10)
+    if frac == 0:
+        return int_to_words(whole)
+    if frac == 5:
+        return "a half" if whole == 0 else f"{int_to_words(whole)} and a half"
+    return f"{int_to_words(whole)} point {_ONES[frac]}"
+
+
+def wants_metric(prompt: str) -> bool:
+    return bool(_METRIC_RE.search(prompt or ""))
+
+
+def _fmt(v: float) -> str:
+    return f"{v:g}"
+
+
+@dataclass(frozen=True)
+class Quantity:
+    text: str  # "6.5 feet"
+    spoken: str  # "six and a half feet"
+
+
+def _unit(value: float, singular: str, plural: str) -> str:
+    return singular if value == 1 else plural
+
+
+def format_distance(meters: float, metric: bool = False) -> Quantity:
+    if metric:
+        if meters < 1.0:
+            cm = max(5, round(meters * 100 / 5) * 5)
+            return Quantity(f"{cm} centimeters", f"{int_to_words(cm)} centimeters")
+        v = round(meters, 1) if meters < 10 else float(round(meters))
+        unit = _unit(v, "meter", "meters")
+        return Quantity(f"{_fmt(v)} {unit}", f"{number_to_words(v)} {unit}")
+
+    feet = meters * M_TO_FT
+    if feet < 3:
+        inches = max(1, round(meters * M_TO_IN))
+        unit = _unit(inches, "inch", "inches")
+        return Quantity(f"{inches} {unit}", f"{int_to_words(inches)} {unit}")
+    if feet < 10:
+        v = round(feet * 2) / 2
+    elif feet < 50:
+        v = float(round(feet))
+    else:
+        v = float(round(feet / 5) * 5)
+    unit = _unit(v, "foot", "feet")
+    return Quantity(f"{_fmt(v)} {unit}", f"{number_to_words(v)} {unit}")
+
+
+def format_dimensions(width_m: float, height_m: float, metric: bool = False) -> Quantity:
+    """'14 by 9 inches' — both sides share the unit chosen by the larger side."""
+    larger = max(width_m, height_m)
+    if metric:
+        if larger < 1.0:
+            w, h, unit = round(width_m * 100), round(height_m * 100), "centimeters"
+        else:
+            w, h, unit = round(width_m, 1), round(height_m, 1), "meters"
+    elif larger * M_TO_IN < 24:
+        w, h, unit = round(width_m * M_TO_IN), round(height_m * M_TO_IN), "inches"
+    else:
+        w, h, unit = round(width_m * M_TO_FT * 2) / 2, round(height_m * M_TO_FT * 2) / 2, "feet"
+    w, h = max(w, 0.5 if unit in ("feet", "meters") else 1), max(h, 0.5 if unit in ("feet", "meters") else 1)
+    return Quantity(
+        f"{_fmt(w)} by {_fmt(h)} {unit}",
+        f"{number_to_words(w)} by {number_to_words(h)} {unit}",
+    )
+
+
+@dataclass(frozen=True)
+class Phrasing:
+    answer: str
+    spoken_answer: str
+
+
+def build_answer(
+    *,
+    distance_m: float | None,
+    target_kind: str,  # "center" | "roi" | "detection"
+    label: str | None = None,
+    dimensions_m: tuple[float, float] | None = None,
+    prompt: str = "",
+    mixed_depth: bool = False,
+) -> Phrasing:
+    if distance_m is None:
+        msg = "I couldn't get a reliable distance there."
+        return Phrasing(msg, msg)
+
+    metric = wants_metric(prompt)
+    d = format_distance(distance_m, metric)
+
+    if target_kind == "detection" and label:
+        text = f"The {label} is about {d.text} away."
+        spoken = f"The {label} is about {d.spoken} away."
+    elif target_kind == "roi":
+        text = f"About {d.text} away in the area you selected."
+        spoken = f"About {d.spoken} away in that area."
+    else:
+        text = f"About {d.text} away in the center of your view."
+        spoken = f"About {d.spoken} away in the center."
+
+    if dimensions_m is not None:
+        dims = format_dimensions(*dimensions_m, metric=metric)
+        text += f" It's roughly {dims.text}."
+        spoken += f" It's roughly {dims.spoken}."
+
+    if mixed_depth:
+        text += " Depth varies a lot there, so treat this as rough."
+        spoken += " That's a rough guess."
+    return Phrasing(text, spoken)

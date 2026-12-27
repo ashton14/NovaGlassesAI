@@ -1,0 +1,153 @@
+# NovaGlassesAI Server
+
+FastAPI backend for the Ray-Ban Meta iOS companion app. It takes a photo and a prompt, runs monocular metric depth estimation with **Depth Anything 3** (`depth-anything/DA3METRIC-LARGE`), and returns a short answer about distance and size that works when read aloud.
+
+## Setup
+
+```bash
+cd backend
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+pip install -r requirements-ml.txt                    # torch + depth-anything-3 (install a CUDA torch build first if you have a GPU)
+cp .env.example .env
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+If you have no GPU, or just want to work on the API itself, install `requirements-dev.txt` and run with `NOVA_DEPTH_BACKEND=mock`. The mock returns a constant depth.
+
+Tests (they use the mock, so no model download is needed):
+
+```bash
+pip install -r requirements-dev.txt && pytest
+```
+
+## Deploy to the cloud (Modal)
+
+The server runs on a serverless GPU on [Modal](https://modal.com). It scales to zero when idle, so you pay only for the seconds it is actually working, and it gives you a fixed HTTPS URL for the iOS app.
+
+```bash
+cd backend
+pip install modal
+modal setup                                                        # once: opens a browser to log in
+modal secret create nova-api-key NOVA_API_KEY=<long-random-string> # the key the iOS app will send
+modal run modal_app.py::download_model                             # optional: cache the model weights now
+modal deploy modal_app.py                                          # prints https://<you>--nova-glasses-server-fastapi-app.modal.run
+```
+
+Generate a key with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+The iOS app calls the printed URL and sends the key as a header on every `/analyze` request:
+```
+Authorization: Bearer <key>        (or  X-API-Key: <key>)
+```
+`/health` stays open, so you can check the deployment without the key:
+```bash
+curl https://<your-url>/health
+curl -H "Authorization: Bearer <key>" -F image=@photo.jpg https://<your-url>/analyze
+```
+
+**What to expect:**
+- **First request after a quiet period:** about 20–60 s while a GPU container starts and loads the model.
+- **Later requests:** about 1 s. The container stays warm for 5 minutes after the last request.
+- **Cost:** roughly $0.80/hr on an L4, billed only while a container is running, so light personal use usually fits inside Modal's free monthly credit. Check current prices on Modal's pricing page.
+- **Logs and usage:** `modal app logs nova-glasses-server`, or the Modal dashboard.
+
+**Tuning:** these environment variables are read at deploy time.
+- `NOVA_MODAL_GPU=T4`: cheaper. If DA3 errors on it, go back to L4.
+- `NOVA_MODAL_IDLE_SECS=600`: keeps the container warm longer. Fewer cold starts, but more idle cost.
+
+Redeploy after any code change with `modal deploy modal_app.py`.
+
+## API
+
+### `GET /health`
+```json
+{"status": "ok", "depth_model": "depth-anything/DA3METRIC-LARGE", "device": "cuda", "detectors_enabled": []}
+```
+If the model fails to load, `status` is `"degraded"` and an `error` field is added. In that state `/analyze` returns 503.
+
+### `POST /analyze` (multipart/form-data)
+| field      | type   | notes |
+|------------|--------|-------|
+| `image`    | file   | JPEG or PNG. The format is sniffed from the bytes, and EXIF orientation is applied. |
+| `prompt`   | string | Optional. Mentioning meters or centimeters switches the answer to metric units. With a detector enabled, words in the prompt select the object. |
+| `fov_deg`  | float  | Optional horizontal field of view. Defaults to `NOVA_DEFAULT_HFOV_DEG`. An empty string is treated as not sent. |
+| `roi_json` | string | Optional `{"x":..,"y":..,"w":..,"h":..}` with a top-left origin. Values are normalized 0–1, or pixels if any value is above 1 or `"units":"px"` is given. |
+
+```bash
+curl -F image=@photo.jpg -F prompt="How far is that?" http://localhost:8000/analyze
+curl -F image=@photo.jpg -F fov_deg=90 -F 'roi_json={"x":0.4,"y":0.4,"w":0.2,"h":0.2}' http://localhost:8000/analyze
+```
+
+### `POST /analyze/json`
+This is the same endpoint with a JSON body: `{"image_base64": "...", "prompt": "...", "fov_deg": 90, "roi": {...}}`. A `data:image/...;base64,` prefix is accepted.
+
+```bash
+echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: application/json' -d @- http://localhost:8000/analyze/json
+```
+
+### Response
+```json
+{
+  "answer": "About 6.5 feet away in the center of your view.",
+  "spoken_answer": "About six and a half feet away in the center.",
+  "distance_meters": 1.98,
+  "distance_feet": 6.5,
+  "estimated_dimensions_meters": null,
+  "confidence_note": "Single-image metric depth estimate without camera calibration or object mask.",
+  "pipeline": {"depth_model": "depth-anything/DA3METRIC-LARGE", "detector_model": null, "latency_ms": 145}
+}
+```
+`estimated_dimensions_meters` is `{"width", "height"}` when an ROI or a detection defines the object. With only the center box it is `null`, because the center box says nothing about object size.
+
+Errors come back as `{"detail": "..."}`:
+- 400: undecodable image or bad base64
+- 401: missing or wrong API key (only when `NOVA_API_KEY` is set)
+- 413: file too large
+- 415: not JPEG or PNG
+- 422: bad ROI or FOV
+- 503: model unavailable
+
+## How the estimate is computed
+1. Focal length in pixels is `(W/2) / tan(hfov/2)`.
+2. DA3METRIC returns a canonical depth. It is converted with `meters = focal_at_processed_res * output / 300` and then resized back to the full image.
+3. The region is a center box (`NOVA_CENTER_FRACTION` of each axis), the ROI, or the chosen detection's box or mask. Its distance is the median of the valid depths between the 10th and 90th percentiles. A wide spread adds a "rough" caveat.
+4. Size uses the pinhole model: `width_m = box_width_px * distance / focal_px`.
+
+**Calibrate the FOV.** `NOVA_DEFAULT_HFOV_DEG=75` is a placeholder. Metric depth and size both scale with focal length, so measure your camera's actual horizontal FOV, or have the app send `fov_deg`. Remember to use the FOV for the image orientation you actually upload.
+
+## Layout
+```
+app/
+  main.py            app factory; models load once at startup
+  config.py          NOVA_* settings
+  schemas.py         response/request models (the iOS contract)
+  errors.py          domain errors -> HTTP status
+  api/               routes (health, analyze) + dependencies
+  models/            base.py protocols, depth_da3.py, depth_mock.py, registry.py
+  services/          imaging, geometry, pipeline, phrasing
+```
+
+## Adding a detector or segmenter
+1. Implement the `Detector` protocol from `app/models/base.py`:
+   ```python
+   class GroundingDinoDetector:
+       name = "grounding_dino"
+       model_id = "IDEA-Research/grounding-dino-base"
+       def detect(self, image, prompt) -> list[Detection]:
+           ...  # return Detection(label, score, (x0, y0, x1, y1), mask_or_None)
+   ```
+2. Register it in `app/models/registry.py`:
+   ```python
+   @register_detector("grounding_dino")
+   def _gdino(settings):
+       from app.models.detector_gdino import GroundingDinoDetector
+       return GroundingDinoDetector()
+   ```
+3. Set `NOVA_DETECTORS=grounding_dino`.
+
+When there is no ROI, the pipeline asks the detectors for candidates. It picks the best one, ranked by:
+- a label that matches words in the prompt
+- a box that contains the image center
+- the detection score
+
+The pipeline then measures the distance on that detection's mask (or box) and reports its size. It also fills in `pipeline.detector_model`, and the answer becomes "The mug is about…". A swap of the depth model works the same way through `register_depth`.
