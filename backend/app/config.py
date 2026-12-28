@@ -37,8 +37,9 @@ class Settings(BaseSettings):
     # --- Geometry ----------------------------------------------------------
     default_hfov_deg: float = Field(
         72.0,
-        description="Horizontal FOV assumed when the client sends none. 72 deg is calibrated for Ray-Ban Meta "
-        "(Gen 2) portrait photos with calibrate.py; recalibrate for another camera.",
+        description="FOV assumed when the client sends none, measured across the photo's SHORT side (the "
+        "horizontal FOV of a portrait photo). Landscape photos get the matching wider horizontal FOV. 72 deg is "
+        "calibrated for Ray-Ban Meta (Gen 2) photos with calibrate.py; recalibrate for another camera.",
     )
     center_fraction: float = Field(0.1, gt=0, le=1, description="Size of the default center box, per axis.")
     high_spread_ratio: float = Field(0.5, description="(p90-p10)/median above which the region is flagged as mixed.")

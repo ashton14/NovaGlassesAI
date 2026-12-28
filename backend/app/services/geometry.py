@@ -48,6 +48,18 @@ def focal_from_hfov(width_px: int, hfov_deg: float) -> float:
     return (width_px / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
 
 
+def default_hfov(width_px: int, height_px: int, short_side_fov_deg: float) -> float:
+    """Horizontal FOV for a photo whose camera spans `short_side_fov_deg` across its short side.
+
+    The calibrated default comes from portrait photos, where the short side is horizontal. The same camera held
+    in landscape sees that angle vertically, so its horizontal FOV is wider: tan(h/2) = tan(s/2) * width/height.
+    """
+    if width_px <= height_px:
+        return short_side_fov_deg
+    half = math.atan(math.tan(math.radians(short_side_fov_deg) / 2) * width_px / height_px)
+    return round(math.degrees(2 * half), 1)
+
+
 def center_box(width: int, height: int, fraction: float) -> PixelBox:
     bw = max(1, round(width * fraction))
     bh = max(1, round(height * fraction))

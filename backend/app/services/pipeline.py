@@ -72,7 +72,7 @@ class AnalysisPipeline:
     ) -> AnalyzeResponse:
         t0 = time.perf_counter()
         orig_w, orig_h = image.size
-        hfov = fov_deg if fov_deg is not None else self.settings.default_hfov_deg
+        hfov = fov_deg if fov_deg is not None else geometry.default_hfov(orig_w, orig_h, self.settings.default_hfov_deg)
         geometry.focal_from_hfov(orig_w, hfov)  # validates the FOV
 
         # Validate the ROI (in original-image coordinates) before spending time on inference.

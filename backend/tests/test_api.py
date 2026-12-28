@@ -7,7 +7,7 @@ from app.config import Settings
 from app.main import create_app
 from app.models.base import Detection
 from app.models.registry import DETECTORS
-from tests.conftest import make_image_bytes
+from tests.conftest import make_image_bytes, short_side_fov
 
 CONTRACT_KEYS = {
     "answer", "spoken_answer", "distance_meters", "distance_feet",
@@ -194,7 +194,7 @@ def detection_client(seg_fail=False, segmenter=True):
     SEGMENTERS["squareseg"] = lambda s: SquareSegmenter(fail=seg_fail)
     try:
         s = Settings(
-            _env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=90.0,
+            _env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=short_side_fov(90.0),
             detectors="boxdet", segmenter="squareseg" if segmenter else "",
         )
         with TestClient(create_app(s)) as c:
@@ -279,7 +279,7 @@ def test_large_photo_is_shrunk_without_changing_the_answer():
     roi = '{"x":1200,"y":900,"w":800,"h":600,"units":"px"}'  # pixel ROI in original-photo coordinates
     results = []
     for limit in (0, 800):
-        s = Settings(_env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=90.0, max_image_side=limit)
+        s = Settings(_env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=short_side_fov(90.0), max_image_side=limit)
         with TestClient(create_app(s)) as c:
             r = c.post("/analyze", files={"image": ("a.jpg", big, "image/jpeg")}, data={"roi_json": roi})
             assert r.status_code == 200, r.text
@@ -293,7 +293,7 @@ def test_large_photo_is_shrunk_without_changing_the_answer():
 
 def test_off_center_object_distance_is_straight_line_and_size_uses_depth():
     # Mock depth is a flat wall 2 m away (z). An ROI near the left edge is farther in a straight line.
-    s = Settings(_env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=90.0)
+    s = Settings(_env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=short_side_fov(90.0))
     with TestClient(create_app(s)) as c:
         r = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(), "image/jpeg")},
                    data={"roi_json": '{"x":0,"y":0.45,"w":0.1,"h":0.1}'})
@@ -328,3 +328,18 @@ def test_detection_bbox_is_the_tight_mask_box():
     # SquareSegmenter: 100 px square around the 640x480 image center
     assert body["measured"] == "detection"
     assert body["bbox"] == [270, 190, 370, 290]
+
+
+def test_default_fov_follows_photo_orientation():
+    # The calibrated default spans the photo's short side: portrait photos use it as-is, landscape ones get the
+    # wider horizontal FOV of the same camera turned sideways.
+    s = Settings(_env_file=None, depth_backend="mock", default_hfov_deg=72.0)
+    with TestClient(create_app(s)) as c:
+        portrait = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(size=(480, 640)), "image/jpeg")}).json()
+        landscape = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(size=(640, 480)), "image/jpeg")}).json()
+        sent = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(size=(640, 480)), "image/jpeg")},
+                      data={"fov_deg": "72"}).json()
+    assert portrait["pipeline"]["fov_deg"] == 72.0
+    assert landscape["pipeline"]["fov_deg"] == 88.2
+    assert landscape["pipeline"]["fov_source"] == "default"
+    assert sent["pipeline"]["fov_deg"] == 72.0  # an explicit fov_deg is used exactly as sent

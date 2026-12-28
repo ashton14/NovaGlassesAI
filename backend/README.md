@@ -75,7 +75,7 @@ If the model fails to load, `status` is `"degraded"` and an `error` field is add
 |------------|--------|-------|
 | `image`    | file   | JPEG or PNG. The format is sniffed from the bytes, and EXIF orientation is applied. |
 | `prompt`   | string | Optional. Mentioning meters or centimeters switches the answer to metric units. With a detector enabled, words in the prompt select the object. |
-| `fov_deg`  | float  | Optional horizontal field of view. Defaults to `NOVA_DEFAULT_HFOV_DEG`. An empty string is treated as not sent. |
+| `fov_deg`  | float  | Optional horizontal field of view of the photo as uploaded, used exactly as sent. Without it the server uses `NOVA_DEFAULT_HFOV_DEG` across the photo's short side: as-is for portrait, widened to match for landscape (72° portrait is 88.2° landscape). An empty string is treated as not sent. |
 | `roi_json` | string | Optional `{"x":..,"y":..,"w":..,"h":..}` with a top-left origin. Values are normalized 0–1, or pixels if any value is above 1 or `"units":"px"` is given. |
 | `target`   | string | Optional object to measure, e.g. `red chair`. Without it, the object is taken from the prompt. |
 
@@ -136,7 +136,7 @@ Errors come back as `{"detail": "..."}`:
 3. The region is a center box (`NOVA_CENTER_FRACTION` of each axis), the ROI, or the chosen detection's box or mask. Its distance is the median of the valid depths between the 10th and 90th percentiles. A wide spread adds a "rough" caveat.
 4. Size uses the pinhole model: `width_m = box_width_px * distance / focal_px`.
 
-**Calibrating the field of view.** Distance scales directly with the assumed horizontal field of view; size doesn't depend on it. The default, `NOVA_DEFAULT_HFOV_DEG=72`, was calibrated from Ray-Ban Meta (Gen 2) portrait photos (3024×4032) of objects 5–7 ft away, measured with a tape measure. At that value each photo came within about ±10%. The photo metadata says a 13 mm-equivalent lens (about 90°), but the photos are lens-corrected, and the calibrated value also absorbs the depth model's own bias, so use the calibrated value.
+**Calibrating the field of view.** Distance scales directly with the assumed horizontal field of view; size doesn't depend on it. The default, `NOVA_DEFAULT_HFOV_DEG=72`, was calibrated from Ray-Ban Meta (Gen 2) portrait photos (3024×4032) of objects 5–7 ft away, measured with a tape measure. At that value each photo came within about ±10%. The photo metadata says a 13 mm-equivalent lens (about 90°), but the photos are lens-corrected, and the calibrated value also absorbs the depth model's own bias, so use the calibrated value. The calibrated angle spans the photo's short side, so a landscape photo from the same camera automatically gets the matching wider horizontal FOV.
 
 To recalibrate, for example for another camera or with more photos:
 1. Put photos in `backend/calibration/` named `<object>_<distance>.jpg`. A bare number means inches; `ft`, `m` and `cm` suffixes also work, e.g. `white_pillow_70.jpeg` or `door_6ft.jpg`. Use full, uncropped photos. The folder is git-ignored.

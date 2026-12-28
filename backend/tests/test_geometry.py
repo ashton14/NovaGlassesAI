@@ -121,3 +121,12 @@ def test_touches_edge():
     assert g.touches_edge(g.PixelBox(0, 10, 50, 60), 100, 100)
     assert g.touches_edge(g.PixelBox(10, 10, 50, 100), 100, 100)
     assert not g.touches_edge(g.PixelBox(10, 10, 90, 90), 100, 100)
+
+
+def test_default_hfov_is_short_side_angle():
+    assert g.default_hfov(3024, 4032, 72.0) == 72.0  # portrait
+    assert g.default_hfov(1000, 1000, 72.0) == 72.0  # square
+    # Landscape: same focal length in pixels as the portrait photo.
+    hfov = g.default_hfov(4032, 3024, 72.0)
+    assert hfov == 88.2
+    assert g.focal_from_hfov(4032, hfov) == pytest.approx(g.focal_from_hfov(3024, 72.0), rel=0.002)
