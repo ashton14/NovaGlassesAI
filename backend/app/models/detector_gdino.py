@@ -22,7 +22,10 @@ CONTRAST_CLASSES = (
     "shoe", "remote", "pillow", "blanket", "lamp", "keyboard", "clock",
 )
 
-_WORD_RE = re.compile(r"[a-z]+")
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+# Background surfaces: kept in the contrast prompt but never allowed to veto a detection.
+SURFACES = {"wall", "floor", "building"}
 
 # Things that are a kind of (or another name for) a contrast class, so that class winning the double-check
 # doesn't mean the object is absent ("sandal" vs "shoe"). Anything not listed is asked of the LLM, if any.
@@ -70,6 +73,8 @@ class GroundingDinoDetector:
         text_threshold: float = 0.25,
         contrast_classes: tuple[str, ...] = CONTRAST_CLASSES,
         verify_threshold: float = 0.15,
+        retry_threshold: float = 0.18,
+        own_weight: float = 0.75,
         rival_margin: float = 0.05,
         same_kind=None,
     ):
@@ -82,6 +87,8 @@ class GroundingDinoDetector:
         self.text_threshold = text_threshold
         self.contrast_classes = contrast_classes
         self.verify_threshold = verify_threshold
+        self.retry_threshold = retry_threshold
+        self.own_weight = own_weight
         self.rival_margin = rival_margin
         # Optional callable(query, rival) -> bool | None, e.g. backed by the LLM parser; set after construction.
         self.same_kind = same_kind
@@ -131,18 +138,42 @@ class GroundingDinoDetector:
         query_words = _words(query)
 
         others = [c for c in self.contrast_classes if not (_words(c) & query_words)]
-        # Both passes in one batch: on a GPU this costs little more than one pass.
-        candidates, verify = self._run(
-            image, [[query], [query, *others]], [self.box_threshold, self.verify_threshold]
-        )
-        log.info("gdino %r pass1: %s", query, [(round(s, 2), l) for l, s, _ in candidates[:5]])
-        if not candidates:
-            return []
+        # Fallback search term: the last word ("ai4 sign" -> "sign"), in case the full phrase confuses the model.
+        head = _WORD_RE.findall(query)[-1:] or [query]
+        head = head[0] if head[0] != query else None
+        prompts = [[query], [query, *others]] + ([[head]] if head else [])
+        # Everything in one batch (on a GPU this costs little more than one pass), at the lowest threshold any
+        # attempt needs; the attempts below then filter by their own threshold.
+        floor = min(self.box_threshold, self.retry_threshold, self.verify_threshold)
+        results = self._run(image, prompts, [floor] * len(prompts))
+        primary, verify = results[0], results[1]
+        fallback = results[2] if head else []
+        log.info("gdino %r pass1: %s", query, [(round(s, 2), l) for l, s, _ in primary[:5]])
+        if head:
+            log.info("gdino %r head %r: %s", query, head, [(round(s, 2), l) for l, s, _ in fallback[:5]])
         log.info("gdino %r pass2: %s", query, [(round(s, 2), l) for l, s, _ in verify[:8]])
 
+        # Attempts in order: full phrase, last word, then both again at a lower threshold.
+        attempts = [(primary, self.box_threshold), (fallback, self.box_threshold),
+                    (primary, self.retry_threshold), (fallback, self.retry_threshold)]
+        for i, (found, threshold) in enumerate(attempts):
+            candidates = [c for c in found if c[1] >= threshold]
+            if not candidates:
+                continue
+            detections = self._verify(query, query_words, candidates, verify)
+            if detections:
+                if i:
+                    log.info("gdino %r: found on fallback attempt %d", query, i)
+                return detections
+        return []
+
+    def _verify(self, query, query_words, candidates, verify) -> list[Detection]:
+        """Drop a candidate only if the contrast pass confidently labels the same spot as a different object."""
         detections = []
         for _, score, box in candidates:
-            own = rival = 0.0
+            # A strong match on its own counts for the object too (scaled: single-phrase scores run higher).
+            own = self.own_weight * score
+            rival = 0.0
             rival_label = ""
             for label, v_score, v_box in verify:
                 if _iou(box, v_box) < 0.5:
@@ -150,6 +181,10 @@ class GroundingDinoDetector:
                 words = _words(label)
                 if words and words <= query_words:
                     own = max(own, v_score)
+                elif words & SURFACES:
+                    # Walls, floors and buildings sit behind everything large (a sign on a wall); they help
+                    # the model label other things but never veto an object.
+                    continue
                 elif v_score > rival:
                     rival, rival_label = v_score, label
             if rival > own + self.rival_margin:
@@ -161,7 +196,6 @@ class GroundingDinoDetector:
                     continue
             detections.append(Detection(label=query, score=score, box_xyxy=box))
         return detections
-
 
     def _is_kind(self, query: str, rival: str) -> bool:
         """Is the query a kind of / another name for the rival label ("sandal" vs "shoe")? Cached."""

@@ -94,15 +94,32 @@ echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: 
 ### Response
 ```json
 {
-  "answer": "About 6.5 feet away in the center of your view.",
-  "spoken_answer": "About six and a half feet away in the center.",
-  "distance_meters": 1.98,
-  "distance_feet": 6.5,
-  "estimated_dimensions_meters": null,
-  "confidence_note": "Single-image metric depth estimate without camera calibration or object mask.",
-  "pipeline": {"depth_model": "depth-anything/DA3METRIC-LARGE", "detector_model": null, "latency_ms": 145}
+  "answer": "The person is about 5.5 feet tall. It's about 19 feet away.",
+  "spoken_answer": "The person is about five and a half feet tall. It's about nineteen feet away.",
+  "distance_meters": 5.79,
+  "distance_feet": 19.0,
+  "estimated_dimensions_meters": {"width": 0.6, "height": 1.68},
+  "confidence_note": "Single-image metric depth estimate, measured on an object mask from IDEA-Research/grounding-dino-base + facebook/sam2.1-hiera-small. Field of view 72 deg assumed (calibrated default; no fov_deg sent).",
+  "measured": "detection",
+  "bbox": [420, 158, 464, 294],
+  "pipeline": {
+    "depth_model": "depth-anything/DA3METRIC-LARGE",
+    "detector_model": "IDEA-Research/grounding-dino-base + facebook/sam2.1-hiera-small",
+    "latency_ms": 1075,
+    "fov_deg": 72.0,
+    "fov_source": "default"
+  }
 }
 ```
+- **`answer` / `spoken_answer`** lead with what was asked. "How tall/wide/long/big" questions give that measurement first, then the distance. Other questions give the distance first.
+- **`distance_meters`** is the straight-line distance from the camera, which is what a tape measure gives.
+- **`measured`** says what was measured:
+  - `detection`: the object named in the question
+  - `roi`: the region the app sent
+  - `center_object`: the object at the center of the view
+  - `center`: the plain center box, used when nothing else applies, including when the named object wasn't found
+- **`bbox`** is the measured region, `[x0, y0, x1, y1]` in the uploaded image's pixels. For an outlined object it's the tight box around the outline. The app can draw it.
+- **`pipeline.fov_deg` / `fov_source`** give the horizontal field of view used, and whether it came from the request (`request`) or is the calibrated default (`default`). `confidence_note` says the same in words.
 `estimated_dimensions_meters` is `{"width", "height"}` when an ROI or a detection defines the object. With only the center box it is `null`, because the center box says nothing about object size.
 
 Errors come back as `{"detail": "..."}`:
@@ -161,6 +178,8 @@ What gets measured, in order:
 If the named object isn't found, the answer says so ("I couldn't find a giraffe.") and gives the distance to the center instead.
 
 To stop look-alikes answering to the name (a cat matched as "giraffe"), the detector is also asked about 30 common objects alongside the requested one, and only matches labelled as the requested object are kept. Similar objects can still match: "red chair" matches a red couch.
+
+If the full phrase finds nothing, the detector retries with its last word ("Ai4 sign" → "sign"), then retries both at a lower threshold. All of these run in one GPU batch. Walls, floors and buildings are in the comparison list but can't veto a match, so large objects on a wall (signs, posters, TVs) aren't thrown out. A "kind of" check keeps a slipper from losing to "shoe": a built-in table first, then the local LLM.
 
 Detection adds about 0.3 s per question on the GPU, and cold starts take about 25 s. Tune with `NOVA_DETECTOR_MIN_SCORE` (default 0.3). `modal run modal_app.py::selftest` prints the detector's scores for objects that are and aren't in a sample photo.
 

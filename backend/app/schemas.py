@@ -18,6 +18,8 @@ class PipelineInfo(BaseModel):
     depth_model: str
     detector_model: str | None = None
     latency_ms: int
+    fov_deg: float | None = None  # horizontal field of view used
+    fov_source: str | None = None  # "request" (the app's fov_deg) or "default" (calibrated default)
 
 
 class AnalyzeResponse(BaseModel):
@@ -27,6 +29,10 @@ class AnalyzeResponse(BaseModel):
     distance_feet: float | None
     estimated_dimensions_meters: DimensionsMeters | None = None
     confidence_note: str
+    measured: str | None = None  # "detection" | "roi" | "center_object" | "center"
+    bbox: list[int] | None = Field(
+        None, description="Measured region [x0, y0, x1, y1] in the uploaded image's pixels (tight box for a mask)."
+    )
     pipeline: PipelineInfo
 
 

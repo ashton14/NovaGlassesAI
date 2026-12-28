@@ -141,11 +141,15 @@ class AnalysisPipeline:
             estimated_dimensions_meters=DimensionsMeters(width=round(dims[0], 2), height=round(dims[1], 2))
             if dims
             else None,
-            confidence_note=self._confidence_note(chosen, fov_deg is not None, region is not None, mixed),
+            confidence_note=self._confidence_note(chosen, hfov, fov_deg is not None, region is not None, mixed),
+            measured=chosen.kind,
+            bbox=self._bbox_in_original(chosen, orig_w / width, orig_h / height),
             pipeline=PipelineInfo(
                 depth_model=depth.model_id,
                 detector_model=" + ".join(chosen.models) or None,
                 latency_ms=latency_ms,
+                fov_deg=hfov,
+                fov_source="request" if fov_deg is not None else "default",
             ),
         )
 
@@ -255,22 +259,30 @@ class AnalysisPipeline:
         return (best[1], best[2]) if best else None
 
     @staticmethod
-    def _confidence_note(target: Target, fov_given: bool, have_depth: bool, mixed: bool) -> str:
+    def _bbox_in_original(target: Target, sx: float, sy: float) -> list[int]:
+        """The measured region as [x0, y0, x1, y1] in the uploaded photo's pixels (tight box for a mask)."""
+        box = (geometry.mask_bbox(target.mask) if target.mask is not None else None) or target.box
+        return [round(box.x0 * sx), round(box.y0 * sy), round(box.x1 * sx), round(box.y1 * sy)]
+
+    @staticmethod
+    def _confidence_note(target: Target, hfov: float, fov_given: bool, have_depth: bool, mixed: bool) -> str:
+        fov_note = (
+            f"Field of view {hfov:g} deg from the app (fov_deg)." if fov_given
+            else f"Field of view {hfov:g} deg assumed (calibrated default; no fov_deg sent)."
+        )
         if not have_depth:
-            return "Not enough valid depth in the region to estimate distance."
-        calib = "without camera calibration" if not fov_given else "using the provided field of view but no full calibration"
+            return f"Not enough valid depth in the region to estimate distance. {fov_note}"
         if target.kind in ("detection", "center_object"):
             seg = "an object mask" if target.mask is not None else "a detector bounding box"
-            note = f"Single-image metric depth estimate {calib}, using {seg} from {' + '.join(target.models)}."
+            where = f"measured on {seg} from {' + '.join(target.models)}"
         elif target.kind == "roi":
-            if target.mask is not None:
-                note = f"Single-image metric depth estimate {calib}, using an object mask inside the selected box."
-            else:
-                note = f"Single-image metric depth estimate {calib}; size assumes the selected box tightly fits the object."
+            where = ("measured on an object mask inside the selected box" if target.mask is not None
+                     else "measured on the selected box; size assumes it tightly fits the object")
         else:
-            note = f"Single-image metric depth estimate {calib} or object mask."
-            if target.not_found:
-                note += f" Could not find '{target.not_found}', so the center of the view was measured."
+            where = "measured at the center of the view with no object mask"
+        note = f"Single-image metric depth estimate, {where}. {fov_note}"
+        if target.kind == "center" and target.not_found:
+            note += f" Could not find '{target.not_found}', so the center of the view was measured."
         if mixed:
             note += " Depth varies widely inside the region."
         return note

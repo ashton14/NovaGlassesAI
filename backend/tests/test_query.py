@@ -13,6 +13,7 @@ from app.services.query import extract_side, extract_target
         ("How tall is that tree over there", "tree"),
         ("how wide is the doorway in meters", "doorway"),
         ("Hey Nova, how far is the bus stop?", "bus stop"),
+        ("how far is the Ai4 sign", "ai4 sign"),
         ("How far is the cat on the left?", "cat"),
         ("how big is the left cat", "cat"),
         ("How far is that?", None),

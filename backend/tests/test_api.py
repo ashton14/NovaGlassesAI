@@ -11,7 +11,7 @@ from tests.conftest import make_image_bytes
 
 CONTRACT_KEYS = {
     "answer", "spoken_answer", "distance_meters", "distance_feet",
-    "estimated_dimensions_meters", "confidence_note", "pipeline",
+    "estimated_dimensions_meters", "confidence_note", "pipeline", "measured", "bbox",
 }
 
 
@@ -34,7 +34,13 @@ def test_analyze_multipart_center(client):
     assert body["estimated_dimensions_meters"] is None
     assert body["answer"] == "About 6.5 feet away in the center of your view."
     assert body["spoken_answer"] == "About six and a half feet away in the center."
-    assert body["confidence_note"] == "Single-image metric depth estimate without camera calibration or object mask."
+    assert body["confidence_note"] == (
+        "Single-image metric depth estimate, measured at the center of the view with no object mask. "
+        "Field of view 75 deg assumed (calibrated default; no fov_deg sent)."
+    )
+    assert body["measured"] == "center"
+    assert body["bbox"] == [288, 216, 352, 264]  # center 10% box of 640x480
+    assert body["pipeline"]["fov_deg"] == 75.0 and body["pipeline"]["fov_source"] == "default"
     assert body["pipeline"]["depth_model"] == "mock-constant-depth"
     assert body["pipeline"]["detector_model"] is None
     assert isinstance(body["pipeline"]["latency_ms"], int)
@@ -296,3 +302,29 @@ def test_off_center_object_distance_is_straight_line_and_size_uses_depth():
     assert 2.6 < body["distance_meters"] < 2.75
     # size from z = 2 m: 64 x 48 px -> 0.4 x 0.3 m
     assert body["estimated_dimensions_meters"] == {"width": 0.4, "height": 0.3}
+
+
+def test_fov_from_request_is_reported():
+    s = Settings(_env_file=None, depth_backend="mock")
+    with TestClient(create_app(s)) as c:
+        body = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(), "image/jpeg")},
+                      data={"fov_deg": "68.5"}).json()
+    assert body["pipeline"]["fov_deg"] == 68.5 and body["pipeline"]["fov_source"] == "request"
+    assert "Field of view 68.5 deg from the app (fov_deg)." in body["confidence_note"]
+
+
+def test_bbox_is_in_original_photo_pixels_after_shrinking():
+    s = Settings(_env_file=None, depth_backend="mock", max_image_side=800)
+    with TestClient(create_app(s)) as c:
+        body = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(size=(3200, 2400)), "image/jpeg")},
+                      data={"roi_json": '{"x":0.25,"y":0.25,"w":0.5,"h":0.5}'}).json()
+    assert body["measured"] == "roi"
+    assert body["bbox"] == [800, 600, 2400, 1800]
+
+
+def test_detection_bbox_is_the_tight_mask_box():
+    with detection_client() as c:
+        body = _ask(c, "How big is the cat?")
+    # SquareSegmenter: 100 px square around the 640x480 image center
+    assert body["measured"] == "detection"
+    assert body["bbox"] == [270, 190, 370, 290]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-_WORD_RE = re.compile(r"[a-z]+(?:'[a-z]+)?")
+_WORD_RE = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
 
 # Words that carry the question, not the object. Anything left over is treated as the object phrase.
 _FILLER = set(
