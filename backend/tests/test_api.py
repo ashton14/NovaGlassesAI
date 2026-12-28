@@ -279,6 +279,20 @@ def test_large_photo_is_shrunk_without_changing_the_answer():
             assert r.status_code == 200, r.text
             results.append(r.json())
     full, small = results
-    assert full["distance_meters"] == small["distance_meters"] == 2.0
+    # same straight-line distance either way (slightly over the 2 m z-depth: the box spans off-center pixels)
+    assert full["distance_meters"] == small["distance_meters"] == 2.03
     # 800 px of 3200 at 90 deg (focal 1600 px) and 2 m -> 1.0 x 0.75 m, whatever the resolution
     assert full["estimated_dimensions_meters"] == small["estimated_dimensions_meters"] == {"width": 1.0, "height": 0.75}
+
+
+def test_off_center_object_distance_is_straight_line_and_size_uses_depth():
+    # Mock depth is a flat wall 2 m away (z). An ROI near the left edge is farther in a straight line.
+    s = Settings(_env_file=None, depth_backend="mock", mock_distance_m=2.0, default_hfov_deg=90.0)
+    with TestClient(create_app(s)) as c:
+        r = c.post("/analyze", files={"image": ("a.jpg", make_image_bytes(), "image/jpeg")},
+                   data={"roi_json": '{"x":0,"y":0.45,"w":0.1,"h":0.1}'})
+        body = r.json()
+    # 640 px wide, 90 deg -> focal 320; box center ~288 px left of center -> factor ~1.35
+    assert 2.6 < body["distance_meters"] < 2.75
+    # size from z = 2 m: 64 x 48 px -> 0.4 x 0.3 m
+    assert body["estimated_dimensions_meters"] == {"width": 0.4, "height": 0.3}

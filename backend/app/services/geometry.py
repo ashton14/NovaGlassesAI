@@ -135,6 +135,21 @@ def region_depth(depth_m: np.ndarray, box: PixelBox, mask: np.ndarray | None = N
     return RegionDepth(median, float(p10), float(p90), values.size / total)
 
 
+def ray_distance(depth_m: np.ndarray, focal_px: float) -> np.ndarray:
+    """Convert z-depth (distance along the viewing direction) into straight-line distance from the camera.
+
+    A pixel at offset (dx, dy) from the image center looks along a ray sqrt(1 + (dx/f)^2 + (dy/f)^2) times longer
+    than its z-depth. A tape measure gives straight-line distance, so off-center objects need this correction
+    (up to ~25% near the edges of a wide-angle camera).
+    """
+    h, w = depth_m.shape
+    xs = (np.arange(w, dtype=np.float32) + 0.5 - w / 2) / focal_px
+    ys = (np.arange(h, dtype=np.float32) + 0.5 - h / 2) / focal_px
+    factor = np.sqrt(1.0 + ys[:, None] ** 2 + xs[None, :] ** 2)
+    return depth_m * factor
+
+
 def metric_size(box: PixelBox, distance_m: float, focal_px: float) -> tuple[float, float]:
-    """Pinhole back-projection of a box at a single depth (square pixels, fx == fy)."""
+    """Pinhole back-projection of a box at a single z-depth (square pixels, fx == fy). Pass z-depth, not
+    straight-line distance."""
     return box.width * distance_m / focal_px, box.height * distance_m / focal_px

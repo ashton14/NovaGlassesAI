@@ -104,7 +104,9 @@ class AnalysisPipeline:
         depth = self.depth.predict(image, focal_px)
         t_depth = time.perf_counter()
 
-        region = geometry.region_depth(depth.depth_m, chosen.box, chosen.mask)
+        # Distance is straight-line (what a tape measure gives); size uses z-depth (what the pinhole model needs).
+        region = geometry.region_depth(geometry.ray_distance(depth.depth_m, focal_px), chosen.box, chosen.mask)
+        z_region = geometry.region_depth(depth.depth_m, chosen.box, chosen.mask) if region else None
         distance_m = region.median_m if region else None
         mixed = bool(region and region.spread_ratio > self.settings.high_spread_ratio)
 
@@ -112,7 +114,7 @@ class AnalysisPipeline:
         if distance_m is not None and chosen.kind != "center":
             size_box = geometry.mask_bbox(chosen.mask) if chosen.mask is not None else chosen.box
             if size_box is not None:
-                dims = geometry.metric_size(size_box, distance_m, focal_px)
+                dims = geometry.metric_size(size_box, z_region.median_m if z_region else distance_m, focal_px)
 
         phrasing = build_answer(
             distance_m=distance_m,

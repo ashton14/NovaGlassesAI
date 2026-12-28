@@ -73,3 +73,12 @@ def test_metric_size_pinhole():
     w, h = g.metric_size(g.PixelBox(0, 0, 100, 50), distance_m=2.0, focal_px=500.0)
     assert (w, h) == (pytest.approx(0.4), pytest.approx(0.2))
     assert not math.isnan(w)
+
+
+def test_ray_distance_corrects_off_center_pixels():
+    depth = np.full((100, 200), 2.0, dtype=np.float32)
+    dist = g.ray_distance(depth, focal_px=100.0)
+    assert dist[50, 100] == pytest.approx(2.0, rel=1e-3)  # image center: unchanged
+    # left edge, vertically centered: offset ~100 px at focal 100 -> sqrt(2) longer
+    assert dist[50, 0] == pytest.approx(2.0 * math.sqrt(1 + (99.5 / 100) ** 2 + (0.5 / 100) ** 2), rel=1e-3)
+    assert (dist >= depth).all()
