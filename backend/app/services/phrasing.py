@@ -179,6 +179,7 @@ def build_answer(
     prompt: str = "",
     mixed_depth: bool = False,
     not_found: str | None = None,
+    cut_off: bool = False,
 ) -> Phrasing:
     intents = measurement_intents(prompt)
     primary = intents[0] if intents else "distance"
@@ -245,6 +246,9 @@ def build_answer(
                 text += f" It's {dt}."
                 spoken += f" It's {ds}."
 
+    if cut_off and dimensions_m is not None:
+        text += " It runs off the edge of the photo, so it's probably bigger than that."
+        spoken += " It runs off the edge of the photo, so it's probably bigger."
     if mixed_depth:
         text += " Depth varies a lot there, so treat this as rough."
         spoken += " That's a rough guess."

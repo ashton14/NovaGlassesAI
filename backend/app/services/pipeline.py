@@ -111,10 +111,18 @@ class AnalysisPipeline:
         mixed = bool(region and region.spread_ratio > self.settings.high_spread_ratio)
 
         dims: tuple[float, float] | None = None
+        cut_off = False
         if distance_m is not None and chosen.kind != "center":
             size_box = geometry.mask_bbox(chosen.mask) if chosen.mask is not None else chosen.box
             if size_box is not None:
                 dims = geometry.metric_size(size_box, z_region.median_m if z_region else distance_m, focal_px)
+                cut_off = chosen.kind == "detection" and geometry.touches_edge(size_box, width, height)
+                if chosen.mask is not None:
+                    # An object seen at an angle looks shorter than it is; its 3D span corrects that. Capped so
+                    # noisy depth can't more than triple the flat width.
+                    span = geometry.horizontal_extent(depth.depth_m, chosen.mask, focal_px)
+                    if span is not None and dims[0] < span <= 3 * dims[0]:
+                        dims = (span, dims[1])
 
         phrasing = build_answer(
             distance_m=distance_m,
@@ -124,6 +132,7 @@ class AnalysisPipeline:
             prompt=prompt,
             mixed_depth=mixed,
             not_found=chosen.not_found,
+            cut_off=cut_off,
         )
         latency_ms = round((time.perf_counter() - t0) * 1000)
         log.info(

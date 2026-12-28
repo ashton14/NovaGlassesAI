@@ -153,3 +153,48 @@ def metric_size(box: PixelBox, distance_m: float, focal_px: float) -> tuple[floa
     """Pinhole back-projection of a box at a single z-depth (square pixels, fx == fy). Pass z-depth, not
     straight-line distance."""
     return box.width * distance_m / focal_px, box.height * distance_m / focal_px
+
+
+def _erode(mask: np.ndarray, iterations: int) -> np.ndarray:
+    """Shrink a boolean mask by `iterations` pixels (3x3 neighborhood), without scipy."""
+    m = mask.astype(bool)
+    for _ in range(iterations):
+        p = np.pad(m, 1, constant_values=False)
+        m = (p[1:-1, 1:-1] & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:])
+    return m
+
+
+def horizontal_extent(depth_m: np.ndarray, mask: np.ndarray, focal_px: float, max_points: int = 5000) -> float | None:
+    """Longest horizontal span of a masked object in 3D, in meters.
+
+    A flat width (pixels x depth / focal) shrinks for an object seen at an angle: a bus photographed from its
+    front corner looks a third as long as it is. Back-projecting the mask into 3D and measuring along its main
+    horizontal direction (the first principal axis of its (x, z) points) recovers that length. The mask is
+    eroded first so edge pixels that pick up background depth don't stretch it, and the 2nd-98th percentile
+    span ignores the remaining outliers. Pass z-depth.
+    """
+    h, w = depth_m.shape
+    core = _erode(mask, 3)
+    if core.sum() < 50:
+        core = mask.astype(bool)
+    vs, us = np.nonzero(core)
+    if vs.size < 20:
+        return None
+    step = max(1, vs.size // max_points)
+    vs, us = vs[::step], us[::step]
+    z = depth_m[vs, us].astype(np.float64)
+    ok = np.isfinite(z) & (z > 0)
+    if ok.sum() < 20:
+        return None
+    z, us = z[ok], us[ok]
+    x = (us + 0.5 - w / 2) * z / focal_px
+    pts = np.stack([x, z], axis=1)
+    pts -= np.median(pts, axis=0)
+    _, _, vt = np.linalg.svd(pts, full_matrices=False)
+    lo, hi = np.percentile(pts @ vt[0], [2, 98])
+    return float(hi - lo)
+
+
+def touches_edge(box: PixelBox, width: int, height: int, margin: int = 2) -> bool:
+    """True when a box reaches the photo's border, i.e. the object is probably cut off."""
+    return box.x0 <= margin or box.y0 <= margin or box.x1 >= width - margin or box.y1 >= height - margin

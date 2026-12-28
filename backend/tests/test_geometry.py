@@ -82,3 +82,42 @@ def test_ray_distance_corrects_off_center_pixels():
     # left edge, vertically centered: offset ~100 px at focal 100 -> sqrt(2) longer
     assert dist[50, 0] == pytest.approx(2.0 * math.sqrt(1 + (99.5 / 100) ** 2 + (0.5 / 100) ** 2), rel=1e-3)
     assert (dist >= depth).all()
+
+
+def _plane_depth(w, h, f, x_a, z_a, x_b, z_b):
+    """z-depth of a vertical plane through floor points (x_a, z_a) and (x_b, z_b), seen by a pinhole camera."""
+    u = np.arange(w) + 0.5 - w / 2
+    # Ray x = u*z/f meets the line x = x_a + t*(x_b-x_a), z = z_a + t*(z_b-z_a).
+    dx, dz = x_b - x_a, z_b - z_a
+    t = (u * z_a / f - x_a) / (dx - u * dz / f)
+    z = z_a + t * dz
+    depth = np.tile(z, (h, 1))
+    cols = (t >= 0) & (t <= 1)
+    mask = np.zeros((h, w), bool)
+    mask[h // 4 : 3 * h // 4, cols] = True
+    return depth, mask
+
+
+def test_horizontal_extent_recovers_length_of_an_angled_object():
+    # A 10 m wall running away from the camera at 60 degrees: its flat width badly underestimates it.
+    w, h, f = 640, 480, 400.0
+    x_a, z_a = -1.0, 5.0
+    x_b, z_b = x_a + 10 * math.cos(math.radians(60)), z_a + 10 * math.sin(math.radians(60))
+    depth, mask = _plane_depth(w, h, f, x_a, z_a, x_b, z_b)
+    box = g.mask_bbox(mask)
+    flat = g.metric_size(box, float(np.median(depth[mask])), f)[0]
+    span = g.horizontal_extent(depth, mask, f)
+    assert flat < 6
+    assert span == pytest.approx(10, rel=0.12)  # outlier trimming errs slightly short
+
+
+def test_horizontal_extent_matches_flat_width_when_facing_the_camera():
+    w, h, f = 640, 480, 400.0
+    depth, mask = _plane_depth(w, h, f, -1.0, 4.0, 1.0, 4.0)
+    assert g.horizontal_extent(depth, mask, f) == pytest.approx(2.0, rel=0.08)
+
+
+def test_touches_edge():
+    assert g.touches_edge(g.PixelBox(0, 10, 50, 60), 100, 100)
+    assert g.touches_edge(g.PixelBox(10, 10, 50, 100), 100, 100)
+    assert not g.touches_edge(g.PixelBox(10, 10, 90, 90), 100, 100)

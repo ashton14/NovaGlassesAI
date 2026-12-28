@@ -85,3 +85,13 @@ def test_height_question_without_an_object():
     assert out.answer.startswith("I couldn't find a giraffe. I can't measure its height")
     plain = p.build_answer(distance_m=2.0, target_kind="center", prompt="how tall is that")
     assert plain.answer.startswith("I couldn't make out a single object to measure its height.")
+
+
+def test_cut_off_object_is_flagged():
+    r = p.build_answer(distance_m=3.0, target_kind="detection", label="fridge", dimensions_m=(0.5, 1.1),
+                       prompt="how tall is the fridge", cut_off=True)
+    assert r.answer.startswith("The fridge is about 3.5 feet tall.")
+    assert "runs off the edge of the photo" in r.answer
+    plain = p.build_answer(distance_m=3.0, target_kind="detection", label="fridge", dimensions_m=(0.5, 1.1),
+                           prompt="how tall is the fridge")
+    assert "edge" not in plain.answer
