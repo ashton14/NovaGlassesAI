@@ -98,7 +98,7 @@ echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: 
   "spoken_answer": "The person is about five and a half feet tall. It's about nineteen feet away.",
   "distance_meters": 5.79,
   "distance_feet": 19.0,
-  "estimated_dimensions_meters": {"width": 0.6, "height": 1.68, "depth": null},
+  "estimated_dimensions_meters": {"width": 0.6, "height": 1.68, "depth": null, "depth_status": "face_on"},
   "confidence_note": "Single-image metric depth estimate, measured on an object mask from IDEA-Research/grounding-dino-base + facebook/sam2.1-hiera-small. Field of view 72 deg assumed (calibrated default; no fov_deg sent).",
   "measured": "detection",
   "bbox": [420, 158, 464, 294],
@@ -120,7 +120,14 @@ echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: 
   - `center`: the plain center box, used when nothing else applies, including when the named object wasn't found
 - **`bbox`** is the measured region, `[x0, y0, x1, y1]` in the uploaded image's pixels. For an outlined object it's the tight box around the outline. The app can draw it.
 - **`pipeline.fov_deg` / `fov_source`** give the horizontal field of view used, and whether it came from the request (`request`) or is the calibrated default (`default`). `confidence_note` says the same in words.
-`estimated_dimensions_meters` is `{"width", "height", "depth"}` when an ROI or a detection defines the object. With only the center box it is `null`, because the center box says nothing about object size. `depth` (front to back) is `null` when the photo shows only the object's face; when it is given, it is measured from the visible part, so it can come out short.
+`estimated_dimensions_meters` is `{"width", "height", "depth", "depth_status"}` when an ROI or a detection defines the object. With only the center box it is `null`, because the center box says nothing about object size.
+- **`depth`** is front to back. It is measured from the visible part of the object, so it can come out short, and `confidence_note` says so.
+- **`depth_status`** says why `depth` is or isn't there:
+  - `measured`: `depth` is a number
+  - `face_on`: only the object's front shows; turning to see a side would help
+  - `no_outline`: there was no object mask (the segmenter failed, or the ROI fell back to a plain box)
+  - `fit_failed`: the mask was too small for a 3D fit
+- When depth is measured, a size answer writes it in `answer` ("The chair is roughly 1.5 by 3 by 1.5 feet (width by height by depth). It's about 6.5 feet away."). `spoken_answer` stays width by height, so Nova never says a depth that may be short.
 
 Errors come back as `{"detail": "..."}`:
 - 400: undecodable image or bad base64

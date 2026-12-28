@@ -112,6 +112,7 @@ class AnalysisPipeline:
 
         dims: tuple[float, float] | None = None
         depth_side: float | None = None
+        depth_status: str | None = None
         cut_off = False
         if distance_m is not None and chosen.kind != "center":
             size_box = geometry.mask_bbox(chosen.mask) if chosen.mask is not None else chosen.box
@@ -119,13 +120,16 @@ class AnalysisPipeline:
                 dims = geometry.metric_size(size_box, z_region.median_m if z_region else distance_m, focal_px)
                 cut_off = chosen.kind == "detection" and geometry.touches_edge(size_box, width, height)
                 if chosen.mask is not None:
-                    dims, depth_side = self._measure_3d(depth.depth_m, chosen.mask, focal_px, dims)
+                    dims, depth_side, depth_status = self._measure_3d(depth.depth_m, chosen.mask, focal_px, dims)
+                else:
+                    depth_status = "no_outline"
 
         phrasing = build_answer(
             distance_m=distance_m,
             target_kind=chosen.kind,
             label=chosen.label,
             dimensions_m=dims,
+            depth_m=depth_side,
             prompt=prompt,
             mixed_depth=mixed,
             not_found=chosen.not_found,
@@ -148,10 +152,13 @@ class AnalysisPipeline:
                 width=round(dims[0], 2),
                 height=round(dims[1], 2),
                 depth=round(depth_side, 2) if depth_side is not None else None,
+                depth_status=depth_status,
             )
             if dims
             else None,
-            confidence_note=self._confidence_note(chosen, hfov, fov_deg is not None, region is not None, mixed),
+            confidence_note=self._confidence_note(
+                chosen, hfov, fov_deg is not None, region is not None, mixed, depth_status == "measured"
+            ),
             measured=chosen.kind,
             bbox=self._bbox_in_original(chosen, orig_w / width, orig_h / height),
             pipeline=PipelineInfo(
@@ -166,7 +173,7 @@ class AnalysisPipeline:
     @staticmethod
     def _measure_3d(
         depth_m: np.ndarray, mask: np.ndarray, focal_px: float, flat: tuple[float, float]
-    ) -> tuple[tuple[float, float], float | None]:
+    ) -> tuple[tuple[float, float], float | None, str]:
         """Correct the flat (pinhole) width and height with the object's upright 3D box.
 
         A flat width is wrong for an object at an angle: a long object turned away looks short, and a box seen
@@ -174,17 +181,17 @@ class AnalysisPipeline:
         shows its top as extra height. The 3D box follows the object's real sides. Each correction is bounded so
         noisy depth can't run away: width stays within 0.6-3x the flat width, and height is only taken from 3D
         when a floor or table showed which way is up. Depth (front to back) is reported when the visible part of
-        the object has any.
+        the object has any. Also returns the depth status: "measured", "face_on" or "fit_failed".
         """
         box = geometry.object_box(depth_m, mask, focal_px, geometry.estimate_up(depth_m, focal_px))
         if box is None:
-            return flat, None
+            return flat, None, "fit_failed"
         w, h = flat
         if 0.6 * w <= box.width <= 3 * w:
             w = box.width
         if box.up_from_scene and 0.2 * h <= box.height <= 1.5 * h:
             h = box.height
-        return (w, h), box.depth
+        return (w, h), box.depth, ("measured" if box.depth is not None else "face_on")
 
     # ------------------------------------------------------------------ question understanding
 
@@ -298,7 +305,9 @@ class AnalysisPipeline:
         return [round(box.x0 * sx), round(box.y0 * sy), round(box.x1 * sx), round(box.y1 * sy)]
 
     @staticmethod
-    def _confidence_note(target: Target, hfov: float, fov_given: bool, have_depth: bool, mixed: bool) -> str:
+    def _confidence_note(
+        target: Target, hfov: float, fov_given: bool, have_depth: bool, mixed: bool, depth_measured: bool = False
+    ) -> str:
         fov_note = (
             f"Field of view {hfov:g} deg from the app (fov_deg)." if fov_given
             else f"Field of view {hfov:g} deg assumed (calibrated default; no fov_deg sent)."
@@ -318,4 +327,6 @@ class AnalysisPipeline:
             note += f" Could not find '{target.not_found}', so the center of the view was measured."
         if mixed:
             note += " Depth varies widely inside the region."
+        if depth_measured:
+            note += " Object depth (front to back) is what's visible and may be low."
         return note

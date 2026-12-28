@@ -85,22 +85,24 @@ def format_distance(meters: float, metric: bool = False) -> Quantity:
     return Quantity(f"{_fmt(v)} {unit}", f"{number_to_words(v)} {unit}")
 
 
-def format_dimensions(width_m: float, height_m: float, metric: bool = False) -> Quantity:
-    """'14 by 9 inches' — both sides share the unit chosen by the larger side."""
+def format_dimensions(width_m: float, height_m: float, metric: bool = False, depth_m: float | None = None) -> Quantity:
+    """'14 by 9 inches', or '14 by 9 by 8 inches' with a depth. Every side shares the unit chosen by the width and
+    height (depth doesn't change the unit, so the first two numbers read the same with or without it)."""
     larger = max(width_m, height_m)
-    if metric:
-        if larger < 1.0:
-            w, h, unit = round(width_m * 100), round(height_m * 100), "centimeters"
-        else:
-            w, h, unit = round(width_m, 1), round(height_m, 1), "meters"
+    sides = [width_m, height_m] + ([depth_m] if depth_m is not None else [])
+    if metric and larger < 1.0:
+        vals, unit = [round(s * 100) for s in sides], "centimeters"
+    elif metric:
+        vals, unit = [round(s, 1) for s in sides], "meters"
     elif larger * M_TO_IN < 24:
-        w, h, unit = round(width_m * M_TO_IN), round(height_m * M_TO_IN), "inches"
+        vals, unit = [round(s * M_TO_IN) for s in sides], "inches"
     else:
-        w, h, unit = round(width_m * M_TO_FT * 2) / 2, round(height_m * M_TO_FT * 2) / 2, "feet"
-    w, h = max(w, 0.5 if unit in ("feet", "meters") else 1), max(h, 0.5 if unit in ("feet", "meters") else 1)
+        vals, unit = [round(s * M_TO_FT * 2) / 2 for s in sides], "feet"
+    floor = 0.5 if unit in ("feet", "meters") else 1
+    vals = [max(v, floor) for v in vals]
     return Quantity(
-        f"{_fmt(w)} by {_fmt(h)} {unit}",
-        f"{number_to_words(w)} by {number_to_words(h)} {unit}",
+        " by ".join(_fmt(v) for v in vals) + f" {unit}",
+        " by ".join(number_to_words(v) for v in vals) + f" {unit}",
     )
 
 
@@ -159,11 +161,20 @@ class Phrasing:
     spoken_answer: str
 
 
-def _dimension_sentence(intent: str, dims: tuple[float, float], metric: bool) -> tuple[str, str]:
-    """('5.5 feet tall', 'five and a half feet tall') for height/width/length; ('roughly 14 by 9 inches', ...) for size."""
+def _dimension_sentence(
+    intent: str, dims: tuple[float, float], metric: bool, depth_m: float | None = None
+) -> tuple[str, str]:
+    """('5.5 feet tall', 'five and a half feet tall') for height/width/length; ('roughly 14 by 9 inches', ...) for size.
+
+    With a measured depth, the written size becomes 'roughly 14 by 9 by 8 inches (width by height by depth)' in the
+    same unit; the spoken size stays width by height, since depth is only what's visible and can come out short.
+    """
     if intent == "size":
         q = format_dimensions(*dims, metric=metric)
-        return f"roughly {q.text}", f"roughly {q.spoken}"
+        if depth_m is None:
+            return f"roughly {q.text}", f"roughly {q.spoken}"
+        t = format_dimensions(*dims, metric=metric, depth_m=depth_m)
+        return f"roughly {t.text} (width by height by depth)", f"roughly {q.spoken}"
     meters = {"height": dims[1], "width": dims[0], "length": max(dims)}[intent]
     q = format_length(meters, metric)
     word = _DIMENSION_WORD[intent]
@@ -176,6 +187,7 @@ def build_answer(
     target_kind: str,  # "center" | "center_object" | "roi" | "detection"
     label: str | None = None,
     dimensions_m: tuple[float, float] | None = None,
+    depth_m: float | None = None,
     prompt: str = "",
     mixed_depth: bool = False,
     not_found: str | None = None,
@@ -194,7 +206,7 @@ def build_answer(
 
     if primary != "distance" and dimensions_m is not None:
         # Lead with the measurement they asked for, then add the distance.
-        dim_text, dim_spoken = _dimension_sentence(primary, dimensions_m, metric)
+        dim_text, dim_spoken = _dimension_sentence(primary, dimensions_m, metric, depth_m)
         if target_kind == "detection" and label:
             text = spoken = f"The {label} is {{}}."
         elif target_kind == "center_object":
@@ -207,7 +219,7 @@ def build_answer(
         # Any other dimension they asked about too ("how tall and wide").
         for extra in intents[1:]:
             if extra not in ("distance", primary):
-                et, es = _dimension_sentence(extra, dimensions_m, metric)
+                et, es = _dimension_sentence(extra, dimensions_m, metric, depth_m)
                 text += f" It's {et}."
                 spoken += f" It's {es}."
         text += f" It's about {d.text} away."
@@ -242,7 +254,7 @@ def build_answer(
             # Answer the specific dimension asked about after the distance ("how far and how tall").
             asked = [i for i in intents if i != "distance"]
             for intent in asked or ["size"]:
-                dt, ds = _dimension_sentence(intent, dimensions_m, metric)
+                dt, ds = _dimension_sentence(intent, dimensions_m, metric, depth_m)
                 text += f" It's {dt}."
                 spoken += f" It's {ds}."
 

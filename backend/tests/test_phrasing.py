@@ -95,3 +95,30 @@ def test_cut_off_object_is_flagged():
     plain = p.build_answer(distance_m=3.0, target_kind="detection", label="fridge", dimensions_m=(0.5, 1.1),
                            prompt="how tall is the fridge")
     assert "edge" not in plain.answer
+
+
+def test_measured_depth_is_written_but_not_spoken():
+    out = p.build_answer(distance_m=2.0, target_kind="detection", label="chair", dimensions_m=(0.52, 0.93),
+                         depth_m=0.48, prompt="How big is the chair?")
+    assert out.answer == ("The chair is roughly 1.5 by 3 by 1.5 feet (width by height by depth). "
+                          "It's about 6.5 feet away.")
+    assert out.spoken_answer == ("The chair is roughly one and a half by three feet. "
+                                 "It's about six and a half feet away.")
+    metric = p.build_answer(distance_m=1.0, target_kind="detection", label="pillow", dimensions_m=(0.37, 0.12),
+                            depth_m=0.28, prompt="How big is the pillow? (in meters)")
+    assert metric.answer.startswith("The pillow is roughly 37 by 12 by 28 centimeters (width by height by depth).")
+    # Distance questions append the size, with depth written there too.
+    far = p.build_answer(distance_m=2.0, target_kind="detection", label="chair", dimensions_m=(0.52, 0.93),
+                         depth_m=0.48, prompt="How far is the chair?")
+    assert far.answer.endswith("It's roughly 1.5 by 3 by 1.5 feet (width by height by depth).")
+    # Single dimensions don't mention depth.
+    tall = p.build_answer(distance_m=2.0, target_kind="detection", label="chair", dimensions_m=(0.52, 0.93),
+                          depth_m=0.48, prompt="How tall is the chair?")
+    assert "depth" not in tall.answer
+
+
+def test_no_depth_keeps_the_answer_unchanged():
+    kw = dict(distance_m=2.0, target_kind="detection", label="chair", dimensions_m=(0.52, 0.93),
+              prompt="How big is the chair?")
+    assert p.build_answer(**kw) == p.build_answer(**kw, depth_m=None)
+    assert p.build_answer(**kw).answer == "The chair is roughly 1.5 by 3 feet. It's about 6.5 feet away."
