@@ -159,11 +159,11 @@ def test_measure_3d_sizes_a_box_seen_from_its_corner(yaw):
     f = 440.0
     depth, mask = _box_scene((0.5, 0.5, 0.9), 2.0, yaw)
     flat = g.metric_size(g.mask_bbox(mask), float(np.median(depth[mask])), f)
-    (w, h), d, status = AnalysisPipeline._measure_3d(depth, mask, f, flat)
+    (w, h), d = AnalysisPipeline._measure_3d(depth, mask, f, flat)
     assert flat[0] > 0.6 and flat[1] > 1.0
     assert w == pytest.approx(0.5, rel=0.1)
     assert h == pytest.approx(0.9, rel=0.06)
-    assert d == pytest.approx(0.5, rel=0.12) and status == "measured"
+    assert d == pytest.approx(0.5, rel=0.12)
 
 
 def test_measure_3d_table_seen_from_above():
@@ -171,7 +171,7 @@ def test_measure_3d_table_seen_from_above():
     f = 440.0
     depth, mask = _box_scene((1.8, 0.9, 0.75), 2.5, 30, pitch_deg=25)
     flat = g.metric_size(g.mask_bbox(mask), float(np.median(depth[mask])), f)
-    (w, h), d, status = AnalysisPipeline._measure_3d(depth, mask, f, flat)
+    (w, h), d = AnalysisPipeline._measure_3d(depth, mask, f, flat)
     assert flat[1] > 1.1
     assert (w, h, d) == (pytest.approx(1.8, rel=0.06), pytest.approx(0.75, rel=0.08), pytest.approx(0.9, rel=0.1))
 
@@ -180,16 +180,16 @@ def test_measure_3d_face_on_object_reports_no_depth():
     f = 440.0
     depth, mask = _box_scene((0.9, 0.75, 1.8), 2.5, 0, pitch_deg=10)  # fridge, front face only
     flat = g.metric_size(g.mask_bbox(mask), float(np.median(depth[mask])), f)
-    (w, h), d, status = AnalysisPipeline._measure_3d(depth, mask, f, flat)
+    (w, h), d = AnalysisPipeline._measure_3d(depth, mask, f, flat)
     assert w == pytest.approx(0.9, rel=0.05) and h == pytest.approx(1.8, rel=0.05)
-    assert d is None and status == "face_on"
+    assert d is None
 
 
-def test_measure_3d_reports_fit_failed_for_a_tiny_mask():
+def test_measure_3d_keeps_the_flat_size_for_a_tiny_mask():
     depth = np.full((100, 100), 2.0, np.float32)
     mask = np.zeros((100, 100), bool)
     mask[50:53, 50:53] = True  # 9 pixels: too few to fit a box
-    assert AnalysisPipeline._measure_3d(depth, mask, 100.0, (0.06, 0.06)) == ((0.06, 0.06), None, "fit_failed")
+    assert AnalysisPipeline._measure_3d(depth, mask, 100.0, (0.06, 0.06)) == ((0.06, 0.06), None)
 
 
 def test_touches_edge():

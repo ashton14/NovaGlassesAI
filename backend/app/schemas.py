@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -14,9 +14,6 @@ class DimensionsMeters(BaseModel):
     height: float
     # Front-to-back, from the visible part of the object; null when it couldn't be measured.
     depth: float | None = None
-    # Why depth is or isn't there: "measured"; "face_on" (only the object's front shows, turning to see a side
-    # would help); "no_outline" (no object mask, only a box); "fit_failed" (the 3D fit found too few points).
-    depth_status: Literal["measured", "face_on", "no_outline", "fit_failed"] | None = None
 
 
 class PipelineInfo(BaseModel):

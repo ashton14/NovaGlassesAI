@@ -112,7 +112,6 @@ class AnalysisPipeline:
 
         dims: tuple[float, float] | None = None
         depth_side: float | None = None
-        depth_status: str | None = None
         cut_off = False
         if distance_m is not None and chosen.kind != "center":
             size_box = geometry.mask_bbox(chosen.mask) if chosen.mask is not None else chosen.box
@@ -120,9 +119,7 @@ class AnalysisPipeline:
                 dims = geometry.metric_size(size_box, z_region.median_m if z_region else distance_m, focal_px)
                 cut_off = chosen.kind == "detection" and geometry.touches_edge(size_box, width, height)
                 if chosen.mask is not None:
-                    dims, depth_side, depth_status = self._measure_3d(depth.depth_m, chosen.mask, focal_px, dims)
-                else:
-                    depth_status = "no_outline"
+                    dims, depth_side = self._measure_3d(depth.depth_m, chosen.mask, focal_px, dims)
 
         phrasing = build_answer(
             distance_m=distance_m,
@@ -152,12 +149,11 @@ class AnalysisPipeline:
                 width=round(dims[0], 2),
                 height=round(dims[1], 2),
                 depth=round(depth_side, 2) if depth_side is not None else None,
-                depth_status=depth_status,
             )
             if dims
             else None,
             confidence_note=self._confidence_note(
-                chosen, hfov, fov_deg is not None, region is not None, mixed, depth_status == "measured"
+                chosen, hfov, fov_deg is not None, region is not None, mixed, depth_side is not None
             ),
             measured=chosen.kind,
             bbox=self._bbox_in_original(chosen, orig_w / width, orig_h / height),
@@ -173,7 +169,7 @@ class AnalysisPipeline:
     @staticmethod
     def _measure_3d(
         depth_m: np.ndarray, mask: np.ndarray, focal_px: float, flat: tuple[float, float]
-    ) -> tuple[tuple[float, float], float | None, str]:
+    ) -> tuple[tuple[float, float], float | None]:
         """Correct the flat (pinhole) width and height with the object's upright 3D box.
 
         A flat width is wrong for an object at an angle: a long object turned away looks short, and a box seen
@@ -181,17 +177,17 @@ class AnalysisPipeline:
         shows its top as extra height. The 3D box follows the object's real sides. Each correction is bounded so
         noisy depth can't run away: width stays within 0.6-3x the flat width, and height is only taken from 3D
         when a floor or table showed which way is up. Depth (front to back) is reported when the visible part of
-        the object has any. Also returns the depth status: "measured", "face_on" or "fit_failed".
+        the object has any.
         """
         box = geometry.object_box(depth_m, mask, focal_px, geometry.estimate_up(depth_m, focal_px))
         if box is None:
-            return flat, None, "fit_failed"
+            return flat, None
         w, h = flat
         if 0.6 * w <= box.width <= 3 * w:
             w = box.width
         if box.up_from_scene and 0.2 * h <= box.height <= 1.5 * h:
             h = box.height
-        return (w, h), box.depth, ("measured" if box.depth is not None else "face_on")
+        return (w, h), box.depth
 
     # ------------------------------------------------------------------ question understanding
 
