@@ -447,7 +447,6 @@ private struct ResultCard: View {
             if !result.answer.measurements.isEmpty {
                 MeasurementTiles(measurements: result.answer.measurements, units: units)
             }
-
             VStack(alignment: .leading, spacing: 6) {
                 Text(result.answer.displayText ?? result.spokenText)
                     .font(.body)
@@ -561,7 +560,7 @@ private struct RecentList: View {
                             .font(.subheadline)
                             .lineLimit(1)
                         Spacer()
-                        if let summary = MeasurementSpeaker.labeledSummary(for: item.answer, units: units) {
+                        if let summary = MeasurementSpeaker.listSummary(for: item.answer, units: units) {
                             Text(summary)
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                         }

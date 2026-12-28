@@ -194,6 +194,63 @@ struct NovaServerClientTests {
         #expect(answer.measuredBox == CGRect(x: 10, y: 8, width: 30, height: 22))
     }
 
+    /// The server's final size-answer wording: `answer` names depth when it's
+    /// measured, `spoken_answer` never does.
+    struct DepthCase: Sendable, CustomTestStringConvertible {
+        let name: String
+        let dimensions: String
+        let answer: String
+        let spoken: String
+        let confidenceNote: String
+        let depth: Double?
+        let summary: String
+        var testDescription: String { name }
+    }
+
+    @Test("Dimensions decode depth when present, null or missing; sizes show W × H (× D)", arguments: [
+        DepthCase(
+            name: "depth measured",
+            dimensions: #"{"width": 0.37, "height": 0.12, "depth": 0.28}"#,
+            answer: "The pillow is roughly 37 by 12 by 28 centimeters (width by height by depth). It's about 2 meters away.",
+            spoken: "The pillow is roughly thirty seven by twelve centimeters. It's about two meters away.",
+            confidenceNote: "Single-image metric depth estimate. Object depth (front to back) is what's visible and may be low.",
+            depth: 0.28, summary: "37 cm × 12 cm × 28 cm"),
+        DepthCase(
+            name: "depth null",
+            dimensions: #"{"width": 0.26, "height": 0.05, "depth": null}"#,
+            answer: "The sandal is roughly 26 by 5 centimeters. It's about 2 meters away.",
+            spoken: "The sandal is roughly twenty six by five centimeters. It's about two meters away.",
+            confidenceNote: "Single-image metric depth estimate.",
+            depth: nil, summary: "26 cm × 5 cm"),
+        DepthCase(
+            name: "depth missing",
+            dimensions: #"{"width": 0.9, "height": 1.8}"#,
+            answer: "The fridge is roughly 90 centimeters by 1.8 meters. It's about 2 meters away.",
+            spoken: "The fridge is roughly ninety centimeters by one point eight meters. It's about two meters away.",
+            confidenceNote: "Single-image metric depth estimate.",
+            depth: nil, summary: "90 cm × 1.8 m"),
+    ])
+    func decodesDepth(_ c: DepthCase) async throws {
+        // Size answers also carry a distance; it must stay out of the size summary.
+        let json = """
+        {"answer": "\(c.answer)", "spoken_answer": "\(c.spoken)", "confidence_note": "\(c.confidenceNote)",
+         "distance_meters": 2.0, "distance_feet": 6.6, "estimated_dimensions_meters": \(c.dimensions)}
+        """
+        StubServer.reset(.init(json: json))
+        let query = SpatialQuery(imageJPEG: Fixtures.photo(width: 64, height: 48), question: "how big is that",
+                                 intent: .dimensions, units: .metric, imageWidth: 64, imageHeight: 48)
+
+        let answer = try await Fixtures.client().analyze(query)
+
+        #expect(answer.measurements.first { $0.kind == .depth }?.meters == c.depth)
+        #expect(answer.measurements.map(\.kind) == (c.depth == nil ? [.width, .height, .distance] : [.width, .height, .depth, .distance]))
+        #expect(MeasurementSpeaker.listSummary(for: answer, units: .metric) == c.summary)
+        // The server's text is used unchanged; Nova never says a depth.
+        #expect(answer.displayText == c.answer)
+        #expect(answer.spokenText == c.spoken)
+        #expect(answer.confidenceNote == c.confidenceNote)
+    }
+
     @Test("Older responses without pipeline FOV, bbox or measured still decode")
     func optionalFieldsMayBeMissing() async throws {
         StubServer.reset(.init(json: #"{"answer": "About 2 m.", "spoken_answer": "About two meters.", "bbox": "bad", "pipeline": {"fov_deg": "x"}}"#))

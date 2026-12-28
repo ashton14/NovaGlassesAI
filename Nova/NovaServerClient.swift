@@ -77,6 +77,8 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
     struct Dimensions: Decodable, Sendable {
         let width: Double?
         let height: Double?
+        /// Front to back. `nil` (missing or null) when depth couldn't be measured.
+        let depth: Double?
     }
 
     struct Pipeline: Decodable, Sendable {
@@ -220,6 +222,10 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             }
             if let height = dims.height {
                 measurements.append(SpatialMeasurement(label: nil, kind: .height, meters: height, confidence: nil))
+            }
+            // After width and height, so the headline reads "W × H × D".
+            if let depth = dims.depth {
+                measurements.append(SpatialMeasurement(label: nil, kind: .depth, meters: depth, confidence: nil))
             }
         }
         // Lead with what the user asked about.

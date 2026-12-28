@@ -200,9 +200,12 @@ nonisolated enum MeasurementSpeaker {
     }
 
     /// Short headline for the result card, e.g. "12 ft" or "4′ × 2′ × 3′".
+    /// Size answers show only W × H (× D); their distance stays in the tiles and text.
     static func headline(for answer: SpatialAnswer, units: MeasurementUnits) -> String? {
-        guard !answer.measurements.isEmpty else { return nil }
-        return answer.measurements.map { shortLength($0.meters, units: units) }.joined(separator: " × ")
+        let hasSize = answer.measurements.contains { $0.kind != .distance }
+        let shown = hasSize ? answer.measurements.filter { $0.kind != .distance } : answer.measurements
+        guard !shown.isEmpty else { return nil }
+        return shown.map { shortLength($0.meters, units: units) }.joined(separator: " × ")
     }
 
     /// Compact labeled summary for lists, e.g. "12 ft away · 5′ 3″ tall".
@@ -211,6 +214,13 @@ nonisolated enum MeasurementSpeaker {
         return answer.measurements
             .map { "\(shortLength($0.meters, units: units)) \($0.kind.suffix)" }
             .joined(separator: " · ")
+    }
+
+    /// Summary for the Recent list: "W × H" or "W × H × D" for sizes (no distance),
+    /// otherwise the labeled summary ("12 ft away", "6′ tall · 8 ft away").
+    static func listSummary(for answer: SpatialAnswer, units: MeasurementUnits) -> String? {
+        let isSize = answer.measurements.contains { $0.kind == .width || $0.kind == .depth }
+        return isSize ? headline(for: answer, units: units) : labeledSummary(for: answer, units: units)
     }
 
     /// The sentence Nova speaks.
