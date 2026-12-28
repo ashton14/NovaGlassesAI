@@ -22,6 +22,16 @@ struct SettingsSheet: View {
                 }
 
                 Section {
+                    LabeledContent("Nova's voice", value: SpeechService.preferredVoiceDescription)
+                } header: {
+                    Text("Voice")
+                } footer: {
+                    Text(SpeechService.hasNaturalVoiceInstalled
+                         ? "Nova uses the most natural voice installed on this iPhone."
+                         : "For a more natural voice, go to Settings › Accessibility › Spoken Content › Voices, choose your language and download a Premium or Enhanced voice. Nova uses it automatically.")
+                }
+
+                Section {
                     Picker("Photo", selection: $model.photoSource) {
                         ForEach(PhotoSource.allCases) { source in
                             Text(source.label).tag(source)

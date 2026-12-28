@@ -177,7 +177,8 @@ final class GlassesManager {
     var isRegistering: Bool { registrationState == .registering }
     var isSessionStarting: Bool { sessionState == .starting }
     var hasSession: Bool { session != nil }
-    var isCameraReady: Bool { photoState == .started }
+    /// Ready for a capture: either stills (photo mode) or live frames (live mode).
+    var isCameraReady: Bool { photoState == .started || (liveStreamWanted && streamState == .streaming) }
 
     /// Simple connection summary for the UI (independent of the camera).
     enum Connection { case notConnected, connecting, connected }
@@ -210,8 +211,15 @@ final class GlassesManager {
     @ObservationIgnored private var camera: MWDATCamera.Camera?
     /// Whether the video-frame fallback's stream listeners are attached to `camera`.
     @ObservationIgnored private var videoTapAttached = false
-    /// The live stream should be running (see `liveStreamEnabled`).
-    @ObservationIgnored private var liveStreamWanted = false
+    /// The live stream should be running (see `liveStreamEnabled`). Observed because
+    /// `isCameraReady` depends on it.
+    private var liveStreamWanted = false
+    /// Stream and Photo can't use the camera at the same time, so switching modes
+    /// means stopping one and starting the other once it has fully stopped.
+    private enum CameraSwitch { case toStream, toPhoto }
+    @ObservationIgnored private var cameraSwitch: CameraSwitch?
+    /// Start the live stream as soon as photo mode is up (i.e. right after connecting).
+    @ObservationIgnored private var startLiveWhenCameraReady = false
     @ObservationIgnored private var liveIdleTask: Task<Void, Never>?
 
     /// Lowest preset that's at least 720p (720x1280), at a low frame rate.
@@ -227,6 +235,10 @@ final class GlassesManager {
     @ObservationIgnored private let frameTap = FrameTap()
     @ObservationIgnored private var pendingPhoto: CheckedContinuation<Data, any Error>?
     @ObservationIgnored private var pendingPhotoID = 0
+    @ObservationIgnored fileprivate var lastPhotoProgressAt = ContinuousClock.now
+    /// Live stream start retries (the glasses' Wi-Fi link can lag the handover from Photo).
+    @ObservationIgnored private var liveRetries = 0
+    @ObservationIgnored private var liveRetryPending = false
     @ObservationIgnored private var connectWhenRegistered = false
     /// Set when a session couldn't start because no glasses were connected yet;
     /// the session starts automatically once a device's link becomes `.connected`.
@@ -265,6 +277,9 @@ final class GlassesManager {
                 self?.connectedDeviceCount = devices.count
                 self?.observeLinkStates(of: devices)
                 self?.refreshDeviceDiagnostics()
+                // "Hey Meta, start Nova" doesn't need a session — listen as soon as
+                // a pair of glasses is known, so a cold launch from Meta is answered.
+                self?.startVoiceTriggerIfNeeded()
             }
         })
     }
@@ -283,6 +298,7 @@ final class GlassesManager {
 
     /// Registers with Meta AI if needed, then starts a session and attaches the camera.
     func connect() async {
+        print("Nova: Connect tapped (registration: \(registrationState), session: \(sessionState), devices: \(wearables.devices.count))")
         lastError = nil
         refreshDeviceDiagnostics()
         guard isRegistered else {
@@ -311,6 +327,7 @@ final class GlassesManager {
 
     /// Unregisters this app from the Meta AI app.
     func unregister() async {
+        print("Nova: removing from Meta AI")
         disconnect()
         do {
             try await wearables.startUnregistration()
@@ -333,31 +350,16 @@ final class GlassesManager {
         isCapturing = true
         defer { isCapturing = false }
 
-        do {
-            return try await requestStill(from: camera.photo)
-        } catch {
-            // Standalone photo didn't arrive — grab a frame from a short video burst instead.
-            print("Nova: photo capture failed (\(error)); trying a video frame")
-            return try await grabVideoFrame(from: camera)
+        if liveStreamWanted {
+            // Live mode: the photo camera is off, so use the next video frame.
+            guard
+                let frame = await frameTap.nextFrame(timeout: .seconds(3)),
+                let jpeg = await LiveFrameEncoder.jpeg(from: frame)
+            else { throw GlassesError.captureTimedOut }
+            print("Nova: used the next live frame")
+            return jpeg
         }
-    }
-
-    /// Briefly starts the camera's video stream, takes one decoded frame as JPEG, then stops it.
-    private func grabVideoFrame(from camera: MWDATCamera.Camera) async throws -> Data {
-        attachVideoTapIfNeeded(to: camera)
-        // If the live stream is already running, just borrow its next frame.
-        let ownsStream = !liveStreamWanted
-        if ownsStream { camera.stream.start() }
-        defer { if ownsStream, !liveStreamWanted { camera.stream.stop() } }
-        guard
-            let frame = await frameTap.nextFrame(timeout: .seconds(8)),
-            let jpeg = frame.jpegData(compressionQuality: 0.9)
-        else {
-            print("Nova: no video frame arrived either (stream state: \(streamState))")
-            throw GlassesError.captureTimedOut
-        }
-        print("Nova: used a video frame from the glasses")
-        return jpeg
+        return try await requestStill(from: camera.photo)
     }
 
     private func attachVideoTapIfNeeded(to camera: MWDATCamera.Camera) {
@@ -373,11 +375,23 @@ final class GlassesManager {
     func startLiveStream() {
         guard liveStreamEnabled else { return }
         keepLiveStreamAlive()
-        // No camera yet: it starts automatically once the camera is ready.
-        guard let camera, isCameraReady else { return }
+        // No camera yet: it starts automatically once the camera is attached.
+        guard let camera else { startLiveWhenCameraReady = true; return }
         attachVideoTapIfNeeded(to: camera)
         liveStreamWanted = true
         frameTap.setKeepsLatest(true)
+        guard cameraSwitch == nil else {
+            cameraSwitch = .toStream // a switch is in flight; make sure it lands on the stream
+            return
+        }
+        if photoState == .started || photoState == .starting {
+            // Photo must fully stop first; `handlePhotoState(.stopped)` starts the stream.
+            liveRetries = 0
+            print("Nova: switching glasses camera to live video")
+            cameraSwitch = .toStream
+            camera.photo.stop()
+            return
+        }
         guard streamState == .stopped || streamState == .stopping else { return }
         print("Nova: starting live camera (720x1280, 7 fps)")
         camera.stream.start()
@@ -391,8 +405,25 @@ final class GlassesManager {
         liveStreamWanted = false
         isLiveStreaming = false
         frameTap.setKeepsLatest(false)
-        // A frame fallback in progress stops the stream itself when it's done.
-        if !isCapturing { camera?.stream.stop() }
+        frameTap.cancelWaiter()
+        guard let camera else { return }
+        if cameraSwitch != nil {
+            cameraSwitch = .toPhoto
+        } else if streamState == .stopped {
+            resumePhotoMode()
+        } else {
+            // `handleStreamState(.stopped)` brings photo mode back.
+            cameraSwitch = .toPhoto
+            camera.stream.stop()
+        }
+    }
+
+    /// Back to stills once the stream is off.
+    private func resumePhotoMode() {
+        guard let camera, !liveStreamWanted, photoState == .stopped else { return }
+        print("Nova: glasses camera back in photo mode")
+        photoState = .starting
+        camera.photo.start()
     }
 
     /// Restarts the idle countdown. Called on every question.
@@ -439,7 +470,9 @@ final class GlassesManager {
     // MARK: Registration
 
     private func handleRegistrationState(_ state: RegistrationState) {
+        print("Nova: Meta AI registration → \(state)")
         registrationState = state
+        if state == .registered { startVoiceTriggerIfNeeded() }
         if state == .registered, connectWhenRegistered {
             connectWhenRegistered = false
             startSession()
@@ -462,6 +495,7 @@ final class GlassesManager {
             sessionState = .starting
             try newSession.start()
         } catch {
+            print("Nova: couldn't start glasses session: \(error)")
             cleanupSession()
             sessionState = .idle
             if error == .noEligibleDevice {
@@ -514,6 +548,7 @@ final class GlassesManager {
 
     fileprivate func handleLinkState(_ state: LinkState) {
         refreshDeviceDiagnostics()
+        if state == .connected { startVoiceTriggerIfNeeded() }
         guard state == .connected, connectWhenDeviceLinks, isRegistered else { return }
         connectWhenDeviceLinks = false
         lastError = nil
@@ -558,7 +593,7 @@ final class GlassesManager {
     }
 
     private func cleanupSession() {
-        stopVoiceTrigger()
+        // The voice trigger keeps running without a session.
         sessionTokens.clear()
         session = nil
     }
@@ -566,18 +601,20 @@ final class GlassesManager {
     // MARK: Voice trigger ("Hey Meta, open Nova")
 
     private func startVoiceTriggerIfNeeded() {
-        guard voiceInvocations == nil else { return }
-        guard let deviceID = session?.device?.identifier ?? deviceSelector.activeDevice else { return }
+        guard voiceInvocations == nil, isRegistered else { return }
+        guard let deviceID = session?.device?.identifier ?? deviceSelector.activeDevice ?? wearables.devices.first else { return }
         do {
             let stream = try VoiceInvocationsStream(wearables: wearables)
             Self.observe(voice: stream, owner: self, launches: launchContinuation, tokens: voiceTokens)
             try stream.start(deviceIdentifier: deviceID)
             voiceInvocations = stream
             isVoiceTriggerReady = true
+            print("Nova: listening for “Hey Meta, start Nova”")
         } catch {
+            // Usually the glasses aren't linked yet; retried when they connect.
             voiceTokens.clear()
             isVoiceTriggerReady = false
-            report(error)
+            print("Nova: voice trigger not ready yet: \(error)")
         }
     }
 
@@ -619,6 +656,7 @@ final class GlassesManager {
                 throw GlassesError.cameraUnavailable
             }
             camera = newCamera
+            if liveStreamEnabled { startLiveWhenCameraReady = true }
             Self.observe(photo: newCamera.photo, owner: self, tokens: streamTokens)
             photoState = .starting
             newCamera.photo.start()
@@ -631,8 +669,25 @@ final class GlassesManager {
     fileprivate func handlePhotoState(_ state: PhotoState) {
         print("Nova: photo state \(state)")
         photoState = state
-        if state == .stopped { teardownCamera() }
-        if state == .started, liveStreamEnabled { startLiveStream() }
+        switch state {
+        case .stopped where cameraSwitch != nil:
+            // We stopped Photo on purpose to hand the camera to the stream.
+            let target = cameraSwitch
+            cameraSwitch = nil
+            if target == .toStream, liveStreamWanted, let camera {
+                print("Nova: starting live camera (720x1280, 7 fps)")
+                camera.stream.start()
+            } else {
+                resumePhotoMode()
+            }
+        case .stopped:
+            teardownCamera()
+        case .started where startLiveWhenCameraReady:
+            startLiveWhenCameraReady = false
+            startLiveStream()
+        default:
+            break
+        }
     }
 
     fileprivate func handlePhotoError(_ error: PhotoError) {
@@ -644,10 +699,28 @@ final class GlassesManager {
     fileprivate func handleStreamState(_ state: StreamState) {
         // The stream only runs briefly for the frame fallback; stopping it must
         // not tear down the camera (photo capture still uses it).
+        let previous = streamState
         streamState = state
+        if state == .stopped, previous != .stopped {
+            if cameraSwitch == .toPhoto || !liveStreamWanted {
+                cameraSwitch = nil
+                resumePhotoMode()
+            } else if liveRetryPending {
+                // A retry is coming; stay in live mode.
+            } else if cameraSwitch == nil {
+                // The stream ended on its own (glasses folded, error…): fall back to stills.
+                print("Nova: live camera stopped unexpectedly")
+                liveStreamWanted = false
+                isLiveStreaming = false
+                frameTap.setKeepsLatest(false)
+                resumePhotoMode()
+                return
+            }
+        }
         guard liveStreamWanted else { return }
         let streaming = state == .streaming
         if streaming, !isLiveStreaming {
+            liveRetries = 0
             print("Nova: live camera streaming")
             onLiveStreamStarted?()
         }
@@ -657,9 +730,22 @@ final class GlassesManager {
     fileprivate func handleStreamError(_ error: StreamError) {
         // A live-stream failure with no capture waiting isn't worth an error banner:
         // questions simply fall back to the photo flow.
+        if liveStreamWanted, !isLiveStreaming, liveRetries < 2, error != .localNetworkPermissionDenied, error != .permissionDenied {
+            liveRetries += 1
+            liveRetryPending = true
+            print("Nova: live camera error: \(error); retrying (\(liveRetries)/2)")
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self else { return }
+                self.liveRetryPending = false
+                guard self.liveStreamWanted, let camera = self.camera else { return }
+                camera.stream.start()
+            }
+            return
+        }
         if liveStreamWanted, pendingPhoto == nil, !isCapturing, error != .localNetworkPermissionDenied {
-            print("Nova: live camera error: \(error)")
-            isLiveStreaming = false
+            print("Nova: live camera error: \(error); using photos instead")
+            stopLiveStream()
             return
         }
         if error == .localNetworkPermissionDenied {
@@ -678,6 +764,8 @@ final class GlassesManager {
         camera?.stop() // idempotent; detaches so a later addCamera() works
         camera = nil
         videoTapAttached = false
+        cameraSwitch = nil
+        startLiveWhenCameraReady = false
         liveStreamWanted = false
         isLiveStreaming = false
         frameTap.setKeepsLatest(false)
@@ -694,11 +782,21 @@ final class GlassesManager {
 
         return try await withCheckedThrowingContinuation { continuation in
             pendingPhoto = continuation
+            lastPhotoProgressAt = .now
             photo.capturePhoto(resolution: .medium, quality: .high)
             Task { [weak self] in
-                // Generous: the still transfers from the glasses after capture.
-                try? await Task.sleep(for: .seconds(10))
-                self?.finishPendingPhoto(id: id, with: .failure(GlassesError.captureTimedOut))
+                // The still crawls over Bluetooth after capture, so keep waiting while
+                // it's still arriving: fail after 10 s without progress, or 45 s total.
+                let start = ContinuousClock.now
+                while true {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, id == self.pendingPhotoID, self.pendingPhoto != nil else { return }
+                    let now = ContinuousClock.now
+                    if now - self.lastPhotoProgressAt > .seconds(10) || now - start > .seconds(45) {
+                        self.finishPendingPhoto(id: id, with: .failure(GlassesError.captureTimedOut))
+                        return
+                    }
+                }
             }
         }
     }
@@ -776,8 +874,9 @@ final class GlassesManager {
         photo.errorPublisher.listen { [weak owner] error in
             Task { @MainActor in owner?.handlePhotoError(error) }
         }.store(in: tokens)
-        photo.transferProgressPublisher.listen { progress in
+        photo.transferProgressPublisher.listen { [weak owner] progress in
             print("Nova: photo transfer \(Int(progress.fraction * 100))%")
+            Task { @MainActor in owner?.lastPhotoProgressAt = .now }
         }.store(in: tokens)
         photo.photoDataPublisher.listen { [weak owner] capture in
             let bytes = capture.imageData

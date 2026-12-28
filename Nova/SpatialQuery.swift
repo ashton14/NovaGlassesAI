@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // MARK: - Units
@@ -79,6 +80,38 @@ nonisolated enum QueryText {
 
 nonisolated enum MeasurementKind: String, Codable, Sendable {
     case distance, height, width, depth, length
+
+    /// Label shown next to the number, e.g. "Distance".
+    var displayName: String {
+        switch self {
+        case .distance: "Distance"
+        case .height: "Height"
+        case .width: "Width"
+        case .depth: "Depth"
+        case .length: "Length"
+        }
+    }
+
+    /// Word that follows a value in compact text, e.g. "12 ft away", "5′ tall".
+    var suffix: String {
+        switch self {
+        case .distance: "away"
+        case .height: "tall"
+        case .width: "wide"
+        case .depth: "deep"
+        case .length: "long"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .distance: "arrow.forward.to.line"
+        case .height: "arrow.up.and.down"
+        case .width: "arrow.left.and.right"
+        case .depth: "arrow.up.left.and.arrow.down.right"
+        case .length: "ruler"
+        }
+    }
 }
 
 nonisolated struct SpatialMeasurement: Sendable, Equatable {
@@ -99,6 +132,14 @@ nonisolated struct SpatialAnswer: Sendable, Equatable {
     var displayText: String? = nil
     /// The model's caveat about accuracy, if any.
     var confidenceNote: String? = nil
+    /// Region that was measured, in the uploaded photo's pixels.
+    var measuredBox: CGRect? = nil
+    /// How the region was chosen: "detection", "roi", "center_object" or "center".
+    var measured: String? = nil
+    /// Horizontal FOV the server used, and whether it was its calibrated
+    /// "default" or our "request" value.
+    var fovDegreesUsed: Double? = nil
+    var fovSource: String? = nil
 }
 
 // MARK: - Spoken / display formatting
@@ -164,6 +205,14 @@ nonisolated enum MeasurementSpeaker {
         return answer.measurements.map { shortLength($0.meters, units: units) }.joined(separator: " × ")
     }
 
+    /// Compact labeled summary for lists, e.g. "12 ft away · 5′ 3″ tall".
+    static func labeledSummary(for answer: SpatialAnswer, units: MeasurementUnits) -> String? {
+        guard !answer.measurements.isEmpty else { return nil }
+        return answer.measurements
+            .map { "\(shortLength($0.meters, units: units)) \($0.kind.suffix)" }
+            .joined(separator: " · ")
+    }
+
     /// The sentence Nova speaks.
     static func sentence(for answer: SpatialAnswer, intent: QueryIntent, units: MeasurementUnits) -> String {
         if let text = answer.spokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
@@ -176,8 +225,12 @@ nonisolated enum MeasurementSpeaker {
         let subject = subjectPhrase(first.label)
 
         if measurements.count >= 2 {
-            let parts = measurements.map { spokenLength($0.meters, units: units) }
-            return "\(subject) is about \(parts.joined(separator: " by "))."
+            // Name each number so it's clear which is which: "12 feet away, 5 feet tall and 3 feet wide".
+            let parts = measurements.map { "\(spokenLength($0.meters, units: units)) \($0.kind.suffix)" }
+            let list = parts.count == 2
+                ? parts.joined(separator: " and ")
+                : parts.dropLast().joined(separator: ", ") + " and " + (parts.last ?? "")
+            return "\(subject) is about \(list)."
         }
 
         let value = spokenLength(first.meters, units: units)

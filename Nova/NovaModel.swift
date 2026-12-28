@@ -74,6 +74,8 @@ final class NovaModel {
     /// instead of capturing from the glasses — handy for testing the model.
     private(set) var testPhoto: UIImage?
     @ObservationIgnored private var testPhotoData: Data?
+    /// Lens FOV across the long side, only for photos from Nova's own iPhone camera.
+    @ObservationIgnored private var testPhotoLensFOV: Double?
     var usesTestPhoto: Bool { testPhotoData != nil }
 
     let glasses: GlassesManager
@@ -168,27 +170,40 @@ final class NovaModel {
         return usesTestPhoto || photoSource == .latestPhoto || (glasses.isCameraReady && !glasses.isCapturing)
     }
 
-    /// Sets (or clears, with `nil`) the library photo used instead of the glasses camera.
-    func setTestPhoto(_ data: Data?) {
+    /// Sets (or clears, with `nil`) the photo used instead of the glasses camera.
+    /// - Parameter lensFOVDegrees: The camera's FOV across the photo's long side —
+    ///   pass it only for iPhone camera photos (`PhoneCamera`). Library photos leave
+    ///   it `nil`; their EXIF Make/Model decides instead (`CameraFOV.libraryPhotoDegrees`).
+    func setTestPhoto(_ data: Data?, lensFOVDegrees: Double? = nil) {
         guard let data, let image = UIImage(data: data) else {
             if data != nil { errorMessage = "That photo couldn't be opened. Try another one." }
             testPhotoData = nil
+            testPhotoLensFOV = nil
             testPhoto = nil
             return
         }
         testPhotoData = data
+        testPhotoLensFOV = lensFOVDegrees
         testPhoto = image
     }
 
     // MARK: Hands-free flow
 
     private func handleVoiceLaunch(_ launch: LaunchApp) async {
-        guard phase == .idle else {
-            _ = await launch.responseHandle.sendFailure(actionOutput: "Nova is busy right now.")
-            return
+        // Answer Meta right away so the glasses don't hang waiting on us.
+        let delivered = await launch.responseHandle.sendSuccess(actionOutput: "Nova is listening.")
+        print("Nova: “Hey Meta, start Nova” received (reply delivered: \(delivered))")
+        // "Hey Meta, start Nova" = turn on "Listen for Nova". (Avoid saying "Nova"
+        // out loud here — the wake word would hear it.)
+        if !wakeWord.isOn {
+            await setWakeWord(true)
         }
-        _ = await launch.responseHandle.sendSuccess(actionOutput: "Nova is listening.")
-        await listenAndAnswer()
+        guard phase == .idle else { return }
+        if wakeWord.isOn {
+            speech.speak("I'm listening. Ask me anything.")
+        } else {
+            speech.speak("Open the app to allow the microphone.")
+        }
     }
 
     /// Says "Yes?", listens for one question through the glasses mic, then answers it.
@@ -259,8 +274,15 @@ final class NovaModel {
         do {
             let rawJPEG: Data
             var maxLongEdge = isPracticeRun ? 1024 : NovaServerClient.maxImageLongEdge
+            // Glasses photos send no fov_deg so the server uses its calibrated,
+            // orientation-aware Ray-Ban Meta default. iPhone camera photos send the
+            // lens FOV; library photos send one only if their EXIF says iPhone.
+            var lensFOV: Double?
+            var isLibraryPhoto = false
             if let testPhotoData {
                 rawJPEG = testPhotoData
+                lensFOV = testPhotoLensFOV
+                isLibraryPhoto = lensFOV == nil
             } else if photoSource == .glassesCamera, let frame = await liveFrameProvider() {
                 // What the glasses see right now (≤ 1 s old) — already 1280 px JPEG 0.8.
                 rawJPEG = frame
@@ -271,6 +293,7 @@ final class NovaModel {
                 case .latestPhoto:
                     phase = .findingPhoto
                     rawJPEG = try await latestPhotoProvider()
+                    isLibraryPhoto = true
                     print("Nova: using latest library photo (\(rawJPEG.count / 1024) KB)")
                 case .glassesCamera:
                     phase = .capturing
@@ -283,6 +306,16 @@ final class NovaModel {
                 maxLongEdge: maxLongEdge
             )
             let imageReadyAt = ContinuousClock.now
+            // Resizing doesn't change the FOV; orientation does (portrait = short side).
+            // EXIF is read from the original — the upload has none.
+            let fov: Double? = if let lensFOV {
+                CameraFOV.horizontalDegrees(longSideDegrees: lensFOV, width: prepared.width, height: prepared.height)
+            } else if isLibraryPhoto {
+                CameraFOV.libraryPhotoDegrees(imageData: rawJPEG, width: prepared.width, height: prepared.height)
+            } else {
+                nil
+            }
+            print("Nova: fov_deg \(fov.map { "\($0)°" } ?? "not sent (server uses its calibrated default)")")
 
             phase = .measuring
             // The server scales to zero; if it's slow, it's probably starting a GPU.
@@ -299,7 +332,8 @@ final class NovaModel {
                 intent: intent,
                 units: units,
                 imageWidth: prepared.width,
-                imageHeight: prepared.height
+                imageHeight: prepared.height,
+                fovDegrees: fov
             ))
 
             let answeredAt = ContinuousClock.now
@@ -309,7 +343,7 @@ final class NovaModel {
                 intent: intent,
                 answer: answer,
                 spokenText: sentence,
-                image: UIImage(data: prepared.data),
+                image: UIImage(data: prepared.data).map { ImagePreparer.outlining(answer.measuredBox, on: $0) },
                 date: .now,
                 isPractice: isPracticeRun,
                 elapsed: .now - askedAt
@@ -438,5 +472,21 @@ nonisolated enum ImagePreparer {
             image.draw(in: CGRect(origin: .zero, size: target))
         }
         return PreparedImage(data: jpeg, width: Int(target.width), height: Int(target.height))
+    }
+
+    /// Draws the server's measured region (pixels of the uploaded photo) on it,
+    /// so the result card shows what was measured.
+    static func outlining(_ box: CGRect?, on image: UIImage) -> UIImage {
+        let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        guard let box, box.intersects(CGRect(origin: .zero, size: size)) else { return image }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            image.draw(in: CGRect(origin: .zero, size: size))
+            let line = max(3, min(size.width, size.height) / 150)
+            UIColor.systemYellow.setStroke()
+            context.cgContext.setLineWidth(line)
+            context.cgContext.stroke(box.insetBy(dx: line / 2, dy: line / 2))
+        }
     }
 }

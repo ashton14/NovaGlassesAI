@@ -91,9 +91,14 @@ final class SpeechService: NSObject {
         outputRouteName = AudioRouting.currentOutputName
 
         let utterance = AVSpeechUtterance(string: trimmed)
-        utterance.voice = AVSpeechSynthesisVoice(language: Locale.current.language.languageCode?.identifier)
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        utterance.prefersAssistiveTechnologySettings = true
+        utterance.voice = Self.preferredVoice
+        // A touch slower than default with a tiny lead-in sounds more conversational,
+        // and the short pause keeps Bluetooth from clipping the first syllable.
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.96
+        utterance.pitchMultiplier = 1.0
+        utterance.preUtteranceDelay = 0.1
+        // Don't let VoiceOver/Spoken Content settings swap our chosen voice back out.
+        utterance.prefersAssistiveTechnologySettings = false
 
         lastSpokenText = trimmed
         currentUtterance = ObjectIdentifier(utterance)
@@ -118,6 +123,54 @@ final class SpeechService: NSObject {
         await withCheckedContinuation { continuation in
             finishContinuation = continuation
         }
+    }
+
+    // MARK: Voice selection
+
+    /// The most natural-sounding installed voice for the user's language.
+    /// Premium (neural) voices beat Enhanced, which beat the built-in compact
+    /// voices. Novelty voices (Bells, Zarvox…) are skipped. Premium/Enhanced
+    /// voices only exist once downloaded in Settings › Accessibility ›
+    /// Spoken Content › Voices.
+    static var preferredVoice: AVSpeechSynthesisVoice? {
+        let current = Locale.current
+        let languageCode = current.language.languageCode?.identifier ?? "en"
+        let fullCode = AVSpeechSynthesisVoice.currentLanguageCode()
+
+        let candidates = AVSpeechSynthesisVoice.speechVoices().filter { voice in
+            voice.language.hasPrefix(languageCode)
+                && !voice.voiceTraits.contains(.isNoveltyVoice)
+        }
+
+        func rank(_ voice: AVSpeechSynthesisVoice) -> Int {
+            let quality: Int = switch voice.quality {
+            case .premium: 300
+            case .enhanced: 200
+            default: 100
+            }
+            // Prefer the user's own region (en-US vs en-GB) at equal quality.
+            return quality + (voice.language == fullCode ? 10 : 0)
+        }
+
+        return candidates.max { rank($0) < rank($1) }
+            ?? AVSpeechSynthesisVoice(language: fullCode)
+    }
+
+    /// Display name and quality of the voice Nova will use, e.g. "Ava (Premium)".
+    static var preferredVoiceDescription: String {
+        guard let voice = preferredVoice else { return "System default" }
+        let quality = switch voice.quality {
+        case .premium: "Premium"
+        case .enhanced: "Enhanced"
+        default: "Standard"
+        }
+        return "\(voice.name) (\(quality))"
+    }
+
+    /// True when only the robotic compact voices are installed.
+    static var hasNaturalVoiceInstalled: Bool {
+        guard let voice = preferredVoice else { return false }
+        return voice.quality == .premium || voice.quality == .enhanced
     }
 
     func replay() {

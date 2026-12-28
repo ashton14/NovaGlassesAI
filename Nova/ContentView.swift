@@ -80,11 +80,11 @@ struct ContentView: View {
                 if connection == .connected { model.warmUpServer() }
             }
             .fullScreenCover(isPresented: $showingCamera) {
-                CameraCaptureView { data in
+                CameraCaptureView { photo in
                     showingCamera = false
-                    if let data {
+                    if let photo {
                         pickedPhoto = nil
-                        model.setTestPhoto(data)
+                        model.setTestPhoto(photo.jpeg, lensFOVDegrees: photo.longSideFOVDegrees)
                     }
                 }
                 .ignoresSafeArea()
@@ -372,6 +372,7 @@ private struct ResultCard: View {
     let result: NovaResult
     let units: MeasurementUnits
     let speech: SpeechService
+    @State private var showsPhoto = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -401,12 +402,8 @@ private struct ResultCard: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let headline = MeasurementSpeaker.headline(for: result.answer, units: units) {
-                Text(headline)
-                    .font(.system(size: 56, weight: .bold, design: .rounded))
-                    .minimumScaleFactor(0.4)
-                    .lineLimit(1)
-                    .contentTransition(.numericText())
+            if !result.answer.measurements.isEmpty {
+                MeasurementTiles(measurements: result.answer.measurements, units: units)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -426,11 +423,25 @@ private struct ResultCard: View {
             if let image = result.image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 200)
+                    // Fit, not fill, so the outlined measured region is never cropped off.
+                    .scaledToFit()
                     .clipShape(.rect(cornerRadius: 14))
+                    .frame(maxWidth: .infinity, maxHeight: 260)
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.semibold))
+                            .padding(8)
+                            .background(.ultraThinMaterial, in: .circle)
+                            .padding(8)
+                    }
+                    .contentShape(.rect)
+                    .onTapGesture { showsPhoto = true }
                     .accessibilityLabel("Photo Nova measured")
+                    .accessibilityHint("Opens the photo full screen so you can zoom in")
+                    .accessibilityAddTraits(.isButton)
+                    .fullScreenCover(isPresented: $showsPhoto) {
+                        PhotoViewer(image: image)
+                    }
             }
 
             Button {
@@ -444,6 +455,46 @@ private struct ResultCard: View {
         }
         .padding(20)
         .background(.background.secondary, in: .rect(cornerRadius: 24))
+    }
+}
+
+/// One labeled tile per measurement ("DISTANCE 12 ft", "HEIGHT 5′ 3″"), so it's
+/// always clear which number is which. A single measurement gets a large tile.
+private struct MeasurementTiles: View {
+    let measurements: [SpatialMeasurement]
+    let units: MeasurementUnits
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(Array(measurements.enumerated()), id: \.offset) { _, measurement in
+                tile(for: measurement)
+            }
+        }
+    }
+
+    private func tile(for measurement: SpatialMeasurement) -> some View {
+        let value = MeasurementSpeaker.shortLength(measurement.meters, units: units)
+        let isSingle = measurements.count == 1
+
+        return VStack(alignment: .leading, spacing: 4) {
+            Label(measurement.kind.displayName, systemImage: measurement.kind.systemImage)
+                .font(.caption.weight(.semibold))
+                .textCase(.uppercase)
+                .foregroundStyle(.tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(value)
+                .font(.system(size: isSingle ? 56 : 30, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .minimumScaleFactor(0.4)
+                .lineLimit(1)
+                .contentTransition(.numericText())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.tint.opacity(0.1), in: .rect(cornerRadius: 14))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(measurement.kind.displayName): \(MeasurementSpeaker.spokenLength(measurement.meters, units: units))")
     }
 }
 
@@ -468,8 +519,8 @@ private struct RecentList: View {
                             .font(.subheadline)
                             .lineLimit(1)
                         Spacer()
-                        if let headline = MeasurementSpeaker.headline(for: item.answer, units: units) {
-                            Text(headline)
+                        if let summary = MeasurementSpeaker.labeledSummary(for: item.answer, units: units) {
+                            Text(summary)
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                         }
                     }

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Client for the NovaGlassesAI depth server.
@@ -82,11 +83,17 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let depthModel: String?
         let detectorModel: String?
         let latencyMs: Double?
+        /// Horizontal FOV the server actually used.
+        let fovDeg: Double?
+        /// "default" (server's calibrated value) or "request" (our `fov_deg`).
+        let fovSource: String?
 
         enum CodingKeys: String, CodingKey {
             case depthModel = "depth_model"
             case detectorModel = "detector_model"
             case latencyMs = "latency_ms"
+            case fovDeg = "fov_deg"
+            case fovSource = "fov_source"
         }
     }
 
@@ -98,6 +105,10 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let estimatedDimensionsMeters: Dimensions?
         let confidenceNote: String?
         let pipeline: Pipeline?
+        /// Measured region, [x0, y0, x1, y1] in the uploaded photo's pixels.
+        let bbox: [Double]?
+        /// "detection", "roi", "center_object" or "center".
+        let measured: String?
 
         enum CodingKeys: String, CodingKey {
             case answer
@@ -107,6 +118,22 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             case estimatedDimensionsMeters = "estimated_dimensions_meters"
             case confidenceNote = "confidence_note"
             case pipeline
+            case bbox
+            case measured
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            answer = try c.decode(String.self, forKey: .answer)
+            spokenAnswer = try c.decode(String.self, forKey: .spokenAnswer)
+            distanceMeters = try c.decodeIfPresent(Double.self, forKey: .distanceMeters)
+            distanceFeet = try c.decodeIfPresent(Double.self, forKey: .distanceFeet)
+            estimatedDimensionsMeters = try c.decodeIfPresent(Dimensions.self, forKey: .estimatedDimensionsMeters)
+            confidenceNote = try c.decodeIfPresent(String.self, forKey: .confidenceNote)
+            // Optional extras: never fail the answer over them.
+            pipeline = try? c.decodeIfPresent(Pipeline.self, forKey: .pipeline)
+            bbox = try? c.decodeIfPresent([Double].self, forKey: .bbox)
+            measured = try? c.decodeIfPresent(String.self, forKey: .measured)
         }
     }
 
@@ -180,7 +207,8 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         if query.units == .metric, !lower.contains("meter"), !lower.contains("metre"), !lower.contains("cm") {
             prompt += " (in meters)"
         }
-        let response = try await analyze(image: query.imageJPEG, prompt: prompt)
+        let response = try await analyze(image: query.imageJPEG, prompt: prompt, fovDeg: query.fovDegrees)
+        print("Nova server: used fov \(response.pipeline?.fovDeg.map { "\($0)°" } ?? "?") (source: \(response.pipeline?.fovSource ?? "?")), measured \(response.measured ?? "?")")
 
         var measurements: [SpatialMeasurement] = []
         if let meters = response.distanceMeters ?? response.distanceFeet.map({ $0 * 0.3048 }) {
@@ -204,8 +232,18 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             spokenText: spoken.isEmpty ? response.answer : spoken,
             measurements: measurements,
             displayText: response.answer,
-            confidenceNote: response.confidenceNote
+            confidenceNote: response.confidenceNote,
+            measuredBox: response.bbox.flatMap(Self.rect(fromBBox:)),
+            measured: response.measured,
+            fovDegreesUsed: response.pipeline?.fovDeg,
+            fovSource: response.pipeline?.fovSource
         )
+    }
+
+    /// `[x0, y0, x1, y1]` → rect, or `nil` if malformed.
+    static func rect(fromBBox box: [Double]) -> CGRect? {
+        guard box.count == 4, box[2] > box[0], box[3] > box[1] else { return nil }
+        return CGRect(x: box[0], y: box[1], width: box[2] - box[0], height: box[3] - box[1])
     }
 
     // MARK: Transport

@@ -10,6 +10,8 @@ nonisolated struct SpatialQuery: Sendable {
     var units: MeasurementUnits
     var imageWidth: Int?
     var imageHeight: Int?
+    /// Horizontal field of view of the image, in degrees, when known.
+    var fovDegrees: Double? = nil
 }
 
 // MARK: - Protocol

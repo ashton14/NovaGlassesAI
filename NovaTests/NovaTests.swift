@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Testing
 import UIKit
 @testable import Nova
@@ -94,7 +95,10 @@ enum Fixtures {
       "distance_feet": 12.0,
       "estimated_dimensions_meters": {"width": 0.5, "height": 2.4},
       "confidence_note": "Estimate is within about 10 percent.",
-      "pipeline": {"depth_model": "depth-pro", "detector_model": "owlv2", "latency_ms": 840}
+      "pipeline": {"depth_model": "depth-pro", "detector_model": "owlv2", "latency_ms": 840,
+                   "fov_deg": 72, "fov_source": "default"},
+      "bbox": [10, 8, 40, 30],
+      "measured": "detection"
     }
     """
 
@@ -107,6 +111,28 @@ enum Fixtures {
                 UIColor.systemTeal.setFill()
                 context.fill(CGRect(x: 0, y: 0, width: width, height: height))
             }
+    }
+
+    /// A photo carrying camera EXIF. Defaults to a Ray-Ban Meta photo, whose 13 mm
+    /// (35 mm-equivalent) would work out to ~90°, not the calibrated 72°.
+    static func photoWithLens(
+        focal35mm: Int = 13, make: String? = "Meta", model: String? = "Ray-Ban Meta Smart Glasses",
+        width: CGFloat = 3024, height: CGFloat = 4032
+    ) -> Data {
+        let plain = photo(width: width, height: height)
+        guard
+            let source = CGImageSourceCreateWithData(plain as CFData, nil),
+            let output = CFDataCreateMutable(nil, 0),
+            let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil)
+        else { return plain }
+        let exif: [CFString: Any] = [kCGImagePropertyExifFocalLenIn35mmFilm: focal35mm]
+        var tiff: [CFString: Any] = [:]
+        if let make { tiff[kCGImagePropertyTIFFMake] = make }
+        if let model { tiff[kCGImagePropertyTIFFModel] = model }
+        let properties: [CFString: Any] = [kCGImagePropertyExifDictionary: exif, kCGImagePropertyTIFFDictionary: tiff]
+        CGImageDestinationAddImageFromSource(destination, source, 0, properties as CFDictionary)
+        CGImageDestinationFinalize(destination)
+        return output as Data
     }
 
     static func client() throws -> NovaServerClient {
@@ -162,6 +188,31 @@ struct NovaServerClientTests {
         #expect(answer.measurements.first?.kind == .distance)
         #expect(answer.measurements.first?.meters == 3.66)
         #expect(answer.measurements.contains { $0.kind == .height && $0.meters == 2.4 })
+        #expect(answer.fovSource == "default")
+        #expect(answer.fovDegreesUsed == 72)
+        #expect(answer.measured == "detection")
+        #expect(answer.measuredBox == CGRect(x: 10, y: 8, width: 30, height: 22))
+    }
+
+    @Test("Older responses without pipeline FOV, bbox or measured still decode")
+    func optionalFieldsMayBeMissing() async throws {
+        StubServer.reset(.init(json: #"{"answer": "About 2 m.", "spoken_answer": "About two meters.", "bbox": "bad", "pipeline": {"fov_deg": "x"}}"#))
+        let query = SpatialQuery(imageJPEG: Fixtures.photo(width: 64, height: 48), question: "how far",
+                                 intent: .distance, units: .metric, imageWidth: 64, imageHeight: 48)
+
+        let answer = try await Fixtures.client().analyze(query)
+
+        #expect(answer.spokenText == "About two meters.")
+        #expect(answer.measuredBox == nil)
+        #expect(answer.fovSource == nil)
+    }
+
+    @Test("fov_deg is sent as a plain number string when given")
+    func sendsFOVField() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        _ = try await Fixtures.client().analyze(image: Fixtures.photo(width: 64, height: 48), prompt: "how far", fovDeg: 53.1)
+        let body = String(decoding: StubServer.lastBody, as: UTF8.self)
+        #expect(body.contains("name=\"fov_deg\"\r\n\r\n53.1\r\n"))
     }
 
     @Test("Health check decodes", arguments: [
@@ -324,6 +375,55 @@ struct NovaPipelineTests {
         model.speech.stop()
     }
 
+    @Test("Glasses photos never send fov_deg, even when EXIF says 13 mm")
+    func glassesPhotoOmitsFieldOfView() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let model = try makeModel()
+        model.latestPhotoProvider = { Fixtures.photoWithLens(focal35mm: 13) }
+
+        await model.ask("how far away is that ladder")
+
+        let body = String(decoding: StubServer.lastBody, as: UTF8.self)
+        #expect(StubServer.requestCount == 1)
+        #expect(!body.contains("fov_deg"), "Server must apply its calibrated 72°")
+        #expect(model.lastResult?.answer.fovSource == "default")
+        model.speech.stop()
+    }
+
+    @Test("Latest library photo from an iPhone sends fov_deg from its EXIF")
+    func iPhoneLibraryPhotoSendsFieldOfView() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let model = try makeModel()
+        model.latestPhotoProvider = {
+            Fixtures.photoWithLens(focal35mm: 26, make: "Apple", model: "iPhone 17 Pro")
+        }
+
+        await model.ask("how far away is that ladder")
+
+        let body = String(decoding: StubServer.lastBody, as: UTF8.self)
+        #expect(body.contains("name=\"fov_deg\"\r\n\r\n53.1\r\n"), "26 mm, portrait 4:3 → 53.1°")
+        model.speech.stop()
+    }
+
+    @Test("Glasses library photos don't send fov_deg; iPhone camera photos do")
+    func phoneCameraSendsFieldOfView() async throws {
+        StubServer.reset(.init(json: Fixtures.ladderJSON))
+        let model = try makeModel()
+        defer { model.setTestPhoto(nil) }
+
+        model.setTestPhoto(Fixtures.photoWithLens(focal35mm: 13))
+        await model.ask("how far away is that ladder")
+        #expect(!String(decoding: StubServer.lastBody, as: UTF8.self).contains("fov_deg"))
+
+        // Portrait iPhone photo from a lens that's 69.4° across its long side.
+        model.setTestPhoto(Fixtures.photo(width: 3024, height: 4032), lensFOVDegrees: 69.4)
+        await model.ask("how far away is that ladder")
+        let body = String(decoding: StubServer.lastBody, as: UTF8.self)
+        let expected = try #require(CameraFOV.horizontalDegrees(longSideDegrees: 69.4, width: 1200, height: 1600))
+        #expect(body.contains("name=\"fov_deg\"\r\n\r\n\(expected)\r\n"))
+        model.speech.stop()
+    }
+
     @Test("Glasses camera: no fresh frame falls back to the photo flow")
     func noLiveFrameFallsBack() async throws {
         StubServer.reset(.init(json: Fixtures.ladderJSON))
@@ -393,4 +493,38 @@ struct NovaPipelineTests {
         model.speech.stop()
     }
 }
+}
+
+
+// MARK: - Field of view
+
+struct CameraFOVTests {
+    @Test("Library photos: only iPhone EXIF gives a FOV, by orientation")
+    func libraryPhotos() {
+        let iPhone = Fixtures.photoWithLens(focal35mm: 26, make: "Apple", model: "iPhone 17 Pro")
+        #expect(CameraFOV.libraryPhotoDegrees(imageData: iPhone, width: 1600, height: 1200) == 67.3)
+        #expect(CameraFOV.libraryPhotoDegrees(imageData: iPhone, width: 1200, height: 1600) == 53.1)
+        #expect(CameraFOV.libraryPhotoDegrees(imageData: Fixtures.photoWithLens(), width: 1200, height: 1600) == nil)
+        let rayBan = Fixtures.photoWithLens(make: "Ray-Ban", model: "Stories")
+        #expect(CameraFOV.libraryPhotoDegrees(imageData: rayBan, width: 1200, height: 1600) == nil)
+        let unknown = Fixtures.photoWithLens(focal35mm: 26, make: nil, model: nil)
+        #expect(CameraFOV.libraryPhotoDegrees(imageData: unknown, width: 1600, height: 1200) == nil)
+        #expect(CameraFOV.libraryPhotoDegrees(imageData: Fixtures.photo(), width: 1600, height: 1200) == nil)
+    }
+
+    @Test("Lens FOV (long side) → horizontal FOV of the upright photo")
+    func orientation() throws {
+        #expect(CameraFOV.horizontalDegrees(longSideDegrees: 69.4, width: 1600, height: 1200) == 69.4)
+        let portrait = try #require(CameraFOV.horizontalDegrees(longSideDegrees: 69.4, width: 1200, height: 1600))
+        #expect(portrait == 54.9)
+        #expect(CameraFOV.horizontalDegrees(longSideDegrees: 0, width: 1600, height: 1200) == nil)
+    }
+
+    @Test("Crops and digital zoom narrow the FOV; no crop leaves it alone")
+    func cropping() {
+        #expect(CameraFOV.cropped(72, keptFraction: 1) == 72)
+        // 2× zoom halves the half-angle tangent.
+        let zoomed = CameraFOV.cropped(90, keptFraction: 0.5)
+        #expect(abs(zoomed - 53.13) < 0.01)
+    }
 }

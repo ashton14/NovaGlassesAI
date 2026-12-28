@@ -86,6 +86,14 @@ struct GlassesSheet: View {
                         }
                         .disabled(glasses.isRegistering)
                     }
+
+                    if glasses.isRegistered {
+                        LabeledContent("“Hey Meta, start Nova”", value: glasses.isVoiceTriggerReady ? "Ready" : "Not ready")
+                        // Re-registering picks up Developer Center changes, e.g. Voice Invocation.
+                        Button("Remove from Meta AI", role: .destructive) {
+                            Task { await glasses.unregister() }
+                        }
+                    }
                 }
 
                 Section {
