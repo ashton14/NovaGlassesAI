@@ -39,5 +39,13 @@
 		<string>bluetooth-peripheral</string>
 		<string>processing</string>
 	</array>
+	<key>WiFiAwareServices</key>
+	<dict>
+		<key>_meta-datax._tcp</key>
+		<dict>
+			<key>Subscribable</key>
+			<dict/>
+		</dict>
+	</dict>
 </dict>
 </plist>

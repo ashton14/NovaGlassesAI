@@ -30,6 +30,37 @@ struct GlassesStatus {
     }
 }
 
+/// Wording and colors for the glasses' Wi-Fi link (the live camera's connection).
+struct WiFiStatus {
+    let glasses: GlassesManager
+
+    var title: String {
+        switch glasses.wiFiLink {
+        case .connected: "Wi-Fi connected"
+        case .joining: "Joining glasses Wi-Fi…"
+        case .pairing: "Waiting for Wi-Fi pairing"
+        case .off: "Wi-Fi off"
+        }
+    }
+
+    var shortTitle: String {
+        switch glasses.wiFiLink {
+        case .connected: "Wi-Fi"
+        case .joining: "Joining"
+        case .pairing: "Pair"
+        case .off: "Wi-Fi off"
+        }
+    }
+
+    var color: Color {
+        switch glasses.wiFiLink {
+        case .connected: .green
+        case .joining, .pairing: .orange
+        case .off: .secondary
+        }
+    }
+}
+
 /// Glasses connection: status, connect/disconnect, and troubleshooting.
 struct GlassesSheet: View {
     let model: NovaModel

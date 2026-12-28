@@ -188,6 +188,17 @@ final class GlassesManager {
         return .notConnected
     }
 
+    /// The glasses' Wi-Fi link (used by the live camera), for the toolbar pill.
+    enum WiFiLink { case off, pairing, joining, connected }
+    var wiFiLink: WiFiLink {
+        if pendingWiFiAwarePairing != nil { return .pairing }
+        if isLiveStreaming { return .connected }
+        if liveStreamWanted, streamState == .starting || streamState == .waitingForDevice { return .joining }
+        // Photo mode asks for the same Wi-Fi link while it starts.
+        if photoState == .starting || cameraSwitch != nil { return .joining }
+        return .off
+    }
+
     var statusText: String {
         if registrationState == .registering { return "Registering in Meta AI…" }
         guard isRegistered else { return "Not connected" }
@@ -243,6 +254,8 @@ final class GlassesManager {
     /// Set when a session couldn't start because no glasses were connected yet;
     /// the session starts automatically once a device's link becomes `.connected`.
     @ObservationIgnored private var connectWhenDeviceLinks = false
+    @ObservationIgnored private var eligibilityRetries = 0
+    @ObservationIgnored private var eligibilityRetryTask: Task<Void, Never>?
     @ObservationIgnored private var linkTokens: [DeviceIdentifier: any AnyListenerToken] = [:]
     @ObservationIgnored private var observerTasks: [Task<Void, Never>] = []
 
@@ -255,6 +268,10 @@ final class GlassesManager {
     let launchRequests: AsyncStream<LaunchApp>
     /// True once Meta can hand "Hey Meta, open Nova" to this app.
     private(set) var isVoiceTriggerReady = false
+
+    /// A one-time Wi-Fi Aware pairing waiting for the user. Once paired, the camera
+    /// streams over Wi-Fi Aware and iOS stops asking to join the glasses' hotspot.
+    private(set) var pendingWiFiAwarePairing: WiFiAwarePairingHandle?
 
     /// `Wearables.configure()` must have been called before this initializer runs.
     init(wearables: any WearablesInterface = Wearables.shared) {
@@ -282,11 +299,47 @@ final class GlassesManager {
                 self?.startVoiceTriggerIfNeeded()
             }
         })
+        observerTasks.append(Task { [weak self, wearables] in
+            for await update in wearables.wiFiAwarePairingUpdates {
+                self?.handleWiFiAwarePairing(update)
+            }
+        })
+    }
+
+    // MARK: Wi-Fi Aware pairing (no more "Join Wi-Fi" prompts)
+
+    private func handleWiFiAwarePairing(_ update: WiFiAwarePairingState) {
+        switch update {
+        case .awaitingConfirmation(let handle):
+            print("Nova: Wi-Fi Aware pairing requested (code \(handle.pairingCode))")
+            pendingWiFiAwarePairing = handle
+        case .finished(let result):
+            print("Nova: Wi-Fi Aware pairing \(result)")
+            pendingWiFiAwarePairing = nil
+            if case .failed = result {
+                lastError = "Couldn't pair with the glasses over Wi-Fi. Nova will use the glasses' hotspot for now."
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    /// Starts the system pairing flow for the pending pairing.
+    func confirmWiFiAwarePairing() {
+        pendingWiFiAwarePairing?.confirm()
+        pendingWiFiAwarePairing = nil
+    }
+
+    /// Skips pairing; this stream falls back to the glasses' hotspot.
+    func declineWiFiAwarePairing() {
+        pendingWiFiAwarePairing?.cancel()
+        pendingWiFiAwarePairing = nil
     }
 
     isolated deinit {
         observerTasks.forEach { $0.cancel() }
         liveIdleTask?.cancel()
+        eligibilityRetryTask?.cancel()
         voiceInvocations?.stop()
         launchContinuation.finish()
         failPendingPhoto(GlassesError.cameraNotReady)
@@ -316,10 +369,24 @@ final class GlassesManager {
         startSession()
     }
 
+    /// Connects on app open without ever opening Meta AI. The SDK reports
+    /// `.unavailable` for a moment at launch, so if registration hasn't loaded yet
+    /// the session starts as soon as it reports `.registered`.
+    func autoConnect() {
+        guard connection == .notConnected else { return }
+        print("Nova: auto-connect (registration: \(registrationState), devices: \(wearables.devices.count))")
+        if isRegistered {
+            startSession()
+        } else {
+            connectWhenRegistered = true
+        }
+    }
+
     /// Ends the device session. `DeviceSession.stop()` cascades to the camera.
     func disconnect() {
         connectWhenRegistered = false
         connectWhenDeviceLinks = false
+        eligibilityRetryTask?.cancel()
         guard let session else { return }
         sessionState = .stopping
         session.stop()
@@ -511,6 +578,9 @@ final class GlassesManager {
         sessionState = state
         switch state {
         case .started:
+            eligibilityRetries = 0
+            if connectWhenDeviceLinks || lastError?.hasPrefix("Waiting for your glasses") == true { lastError = nil }
+            connectWhenDeviceLinks = false
             startVoiceTriggerIfNeeded()
             Task { await attachCameraIfNeeded() }
         case .stopped:
@@ -533,6 +603,27 @@ final class GlassesManager {
         connectWhenDeviceLinks = true
         refreshDeviceDiagnostics()
         lastError = "Waiting for your glasses to connect… Put them on and open the Meta AI app. This app will continue automatically."
+        scheduleEligibilityRetry()
+    }
+
+    /// The link can report `.connected` a moment before `AutoDeviceSelector` treats
+    /// the glasses as eligible, and the link state won't change again after that —
+    /// so while a link is up, keep retrying the session for a little while.
+    private func scheduleEligibilityRetry() {
+        let anyLinked = wearables.devices.contains { wearables.deviceForIdentifier($0)?.linkState == .connected }
+        guard anyLinked, eligibilityRetries < 15 else {
+            if !anyLinked { eligibilityRetries = 0 }
+            return
+        }
+        eligibilityRetries += 1
+        eligibilityRetryTask?.cancel()
+        eligibilityRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self, self.connectWhenDeviceLinks, self.isRegistered, self.session == nil else { return }
+            print("Nova: glasses linked; retrying session (\(self.eligibilityRetries)/15)")
+            self.connectWhenDeviceLinks = false
+            self.startSession()
+        }
     }
 
     // MARK: Device link monitoring
@@ -701,6 +792,7 @@ final class GlassesManager {
         // not tear down the camera (photo capture still uses it).
         let previous = streamState
         streamState = state
+        if state != previous { print("Nova: live camera state \(state)") }
         if state == .stopped, previous != .stopped {
             if cameraSwitch == .toPhoto || !liveStreamWanted {
                 cameraSwitch = nil

@@ -61,7 +61,6 @@ final class NovaModel {
     var serverURL: String = NovaModel.storedServerURL() {
         didSet { UserDefaults.standard.set(serverURL, forKey: Keys.serverURL) }
     }
-
     // MARK: State
 
     var question = ""
@@ -146,6 +145,29 @@ final class NovaModel {
             }
         } else {
             wakeWord.stop()
+        }
+    }
+
+    // MARK: App open
+
+    /// Runs each time the app becomes active: wakes the server, reconnects the
+    /// glasses, and starts listening for "Nova".
+    ///
+    /// Connecting brings up the glasses camera; with the glasses camera as the photo
+    /// source the live stream then starts, which joins the glasses' Wi-Fi.
+    /// Never starts registration (it would bounce to the Meta AI app on every
+    /// launch) — the first-time "Connect" still has to be tapped once.
+    func autoStart() async {
+        warmUpServer()
+        glasses.autoConnect()
+        print("Nova: auto-start (already listening: \(wakeWord.isOn))")
+        // "Listen for Nova" always turns on when the app opens.
+        if !wakeWord.isOn {
+            await setWakeWord(true)
+            print(wakeWord.isOn ? "Nova: listening for “Nova”" : "Nova: couldn't start listening: \(errorMessage ?? "unknown")")
+        } else if wakeWord.isOn {
+            // Already listening: make sure the live camera (glasses Wi-Fi) is up.
+            glasses.startLiveStream()
         }
     }
 

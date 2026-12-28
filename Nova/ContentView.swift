@@ -1,3 +1,4 @@
+import MWDATCore
 import PhotosUI
 import SwiftUI
 
@@ -52,11 +53,17 @@ struct ContentView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Nova")
             .toolbar {
+                // One item holding both pills, so iOS can't tuck the Wi-Fi pill
+                // into the toolbar's overflow menu.
                 ToolbarItem(placement: .topBarLeading) {
                     Button { showingGlasses = true } label: {
-                        StatusPill(status: GlassesStatus(glasses: glasses))
+                        HStack(spacing: 12) {
+                            StatusPill(status: GlassesStatus(glasses: glasses))
+                            StatusPill(status: WiFiStatus(glasses: glasses))
+                        }
+                        .fixedSize()
                     }
-                    .accessibilityLabel("Glasses: \(GlassesStatus(glasses: glasses).title)")
+                    .accessibilityLabel("Glasses: \(GlassesStatus(glasses: glasses).title). \(WiFiStatus(glasses: glasses).title)")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showingSettings = true } label: {
@@ -74,7 +81,20 @@ struct ContentView: View {
                 SettingsSheet(model: model)
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
-                if phase == .active { model.warmUpServer() }
+                if phase == .active { Task { await model.autoStart() } }
+            }
+            .alert(
+                "Pair Nova with your glasses",
+                isPresented: Binding(
+                    get: { glasses.pendingWiFiAwarePairing != nil },
+                    set: { if !$0 && glasses.pendingWiFiAwarePairing != nil { glasses.declineWiFiAwarePairing() } }
+                ),
+                presenting: glasses.pendingWiFiAwarePairing
+            ) { _ in
+                Button("Pair") { glasses.confirmWiFiAwarePairing() }
+                Button("Not Now", role: .cancel) { glasses.declineWiFiAwarePairing() }
+            } message: { pairing in
+                Text("Pairing code: \(pairing.pairingCode)\n\nPair once and Nova will connect to your glasses' camera without asking to join their Wi-Fi each time.")
             }
             .onChange(of: glasses.connection) { _, connection in
                 if connection == .connected { model.warmUpServer() }
@@ -258,18 +278,40 @@ struct ContentView: View {
 
 /// Compact glasses status shown in the toolbar.
 private struct StatusPill: View {
-    let status: GlassesStatus
+    let title: String
+    let color: Color
+    var systemImage: String?
+
+    init(status: GlassesStatus) {
+        self.init(title: status.shortTitle, color: status.color)
+    }
+
+    init(status: WiFiStatus) {
+        self.init(title: status.shortTitle, color: status.color, systemImage: "wifi")
+    }
+
+    init(title: String, color: Color, systemImage: String? = nil) {
+        self.title = title
+        self.color = color
+        self.systemImage = systemImage
+    }
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(status.color)
-                .frame(width: 8, height: 8)
-            Text(status.shortTitle)
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(color)
+            } else {
+                Circle()
+                    .fill(color)
+                    .frame(width: 8, height: 8)
+            }
+            Text(title)
                 .font(.subheadline.weight(.medium))
                 .contentTransition(.opacity)
         }
-        .animation(.smooth, value: status.shortTitle)
+        .animation(.smooth, value: title)
     }
 }
 
