@@ -12,6 +12,8 @@ from app.config import DEFAULT_PROMPT
 class DimensionsMeters(BaseModel):
     width: float
     height: float
+    # Front-to-back, from the visible part of the object; null when the photo shows only its face.
+    depth: float | None = None
 
 
 class PipelineInfo(BaseModel):

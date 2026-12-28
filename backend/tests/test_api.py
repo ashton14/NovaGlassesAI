@@ -55,7 +55,7 @@ def test_analyze_with_roi_and_fov_gives_dimensions(client):
     )
     assert r.status_code == 200, r.text
     dims = r.json()["estimated_dimensions_meters"]
-    assert dims == {"width": 0.99, "height": 0.74}
+    assert dims == {"width": 0.99, "height": 0.74, "depth": None}
     assert "area you selected" in r.json()["answer"]
 
 
@@ -219,7 +219,7 @@ def test_named_object_is_detected_then_segmented():
         assert body["answer"] == "The cat is roughly 2 by 2 feet. It's about 6.5 feet away."
         assert body["pipeline"]["detector_model"] == "box-detector + square-seg"
         # 100 px mask at 2 m with focal 320 px (640 px wide, 90 deg) -> 0.625 m
-        assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
+        assert body["estimated_dimensions_meters"] == {"width": 0.63, "height": 0.62, "depth": None}
         assert "object mask" in body["confidence_note"]
 
 
@@ -245,14 +245,14 @@ def test_unnamed_object_uses_center_point_segmentation():
         assert c.detector.queries == []  # nothing to search for
         assert body["answer"].startswith("The object in the center of your view is roughly 2 by 2 feet.")
         assert body["spoken_answer"].startswith("That's roughly two by two feet.")
-        assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
+        assert body["estimated_dimensions_meters"] == {"width": 0.63, "height": 0.62, "depth": None}
         assert body["pipeline"]["detector_model"] == "square-seg"
 
 
 def test_roi_is_refined_by_segmenter():
     with detection_client() as c:
         body = _ask(c, "how big is this", roi_json='{"x":0.25,"y":0.25,"w":0.5,"h":0.5}')
-        assert body["estimated_dimensions_meters"] == {"width": 0.62, "height": 0.62}
+        assert body["estimated_dimensions_meters"] == {"width": 0.63, "height": 0.62, "depth": None}
         assert "mask inside the selected box" in body["confidence_note"]
 
 
@@ -261,7 +261,7 @@ def test_segmenter_failure_degrades_to_box():
         body = _ask(c, "How big is the cat?")
         assert body["pipeline"]["detector_model"] == "box-detector"
         # box is half the image: 320 x 240 px at 2 m, focal 320 -> 2.0 x 1.5 m
-        assert body["estimated_dimensions_meters"] == {"width": 2.0, "height": 1.5}
+        assert body["estimated_dimensions_meters"] == {"width": 2.0, "height": 1.5, "depth": None}
         assert "bounding box" in body["confidence_note"]
 
 
@@ -269,9 +269,9 @@ def test_side_word_picks_leftmost_object():
     with detection_client(segmenter=False) as c:
         center = _ask(c, "How big is the cat?")
         left = _ask(c, "How big is the cat on the left?")
-        assert center["estimated_dimensions_meters"] == {"width": 2.0, "height": 1.5}
+        assert center["estimated_dimensions_meters"] == {"width": 2.0, "height": 1.5, "depth": None}
         # left cat box: 128 x 96 px at 2 m, focal 320 -> 0.8 x 0.6 m
-        assert left["estimated_dimensions_meters"] == {"width": 0.8, "height": 0.6}
+        assert left["estimated_dimensions_meters"] == {"width": 0.8, "height": 0.6, "depth": None}
 
 
 def test_large_photo_is_shrunk_without_changing_the_answer():
@@ -288,7 +288,7 @@ def test_large_photo_is_shrunk_without_changing_the_answer():
     # same straight-line distance either way (slightly over the 2 m z-depth: the box spans off-center pixels)
     assert full["distance_meters"] == small["distance_meters"] == 2.03
     # 800 px of 3200 at 90 deg (focal 1600 px) and 2 m -> 1.0 x 0.75 m, whatever the resolution
-    assert full["estimated_dimensions_meters"] == small["estimated_dimensions_meters"] == {"width": 1.0, "height": 0.75}
+    assert full["estimated_dimensions_meters"] == small["estimated_dimensions_meters"] == {"width": 1.0, "height": 0.75, "depth": None}
 
 
 def test_off_center_object_distance_is_straight_line_and_size_uses_depth():
@@ -301,7 +301,7 @@ def test_off_center_object_distance_is_straight_line_and_size_uses_depth():
     # 640 px wide, 90 deg -> focal 320; box center ~288 px left of center -> factor ~1.35
     assert 2.6 < body["distance_meters"] < 2.75
     # size from z = 2 m: 64 x 48 px -> 0.4 x 0.3 m
-    assert body["estimated_dimensions_meters"] == {"width": 0.4, "height": 0.3}
+    assert body["estimated_dimensions_meters"] == {"width": 0.4, "height": 0.3, "depth": None}
 
 
 def test_fov_from_request_is_reported():

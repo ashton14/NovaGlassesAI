@@ -176,35 +176,145 @@ def _erode(mask: np.ndarray, iterations: int) -> np.ndarray:
     return m
 
 
-def horizontal_extent(depth_m: np.ndarray, mask: np.ndarray, focal_px: float, max_points: int = 5000) -> float | None:
-    """Longest horizontal span of a masked object in 3D, in meters.
+CAMERA_UP = np.array([0.0, -1.0, 0.0])  # camera coordinates: x right, y down, z forward
 
-    A flat width (pixels x depth / focal) shrinks for an object seen at an angle: a bus photographed from its
-    front corner looks a third as long as it is. Back-projecting the mask into 3D and measuring along its main
-    horizontal direction (the first principal axis of its (x, z) points) recovers that length. The mask is
-    eroded first so edge pixels that pick up background depth don't stretch it, and the 2nd-98th percentile
-    span ignores the remaining outliers. Pass z-depth.
+
+@dataclass(frozen=True)
+class Box3D:
+    """An upright 3D box around the visible part of an object, in meters.
+
+    `width` is the longer horizontal side, `depth` the shorter one, `height` the vertical extent. A single photo
+    only shows the front of an object, so `depth` is what is visible of it: right for an object seen from a corner,
+    too small for one seen face-on.
+    """
+
+    width: float
+    depth: float | None  # None when the visible part has no more depth than the depth map's noise
+    height: float
+    up_from_scene: bool  # True when "up" came from a floor/table plane rather than the camera's own up
+
+
+def _back_project(depth_m: np.ndarray, vs: np.ndarray, us: np.ndarray, focal_px: float) -> np.ndarray:
+    h, w = depth_m.shape
+    z = depth_m[vs, us].astype(np.float64)
+    x = (us + 0.5 - w / 2) * z / focal_px
+    y = (vs + 0.5 - h / 2) * z / focal_px
+    pts = np.stack([x, y, z], axis=1)
+    return pts[np.isfinite(z) & (z > 0)]
+
+
+def estimate_up(
+    depth_m: np.ndarray, focal_px: float, max_tilt_deg: float = 40.0, iterations: int = 200, seed: int = 0
+) -> np.ndarray | None:
+    """Gravity "up" in camera coordinates, from the largest floor- or table-like plane in the depth map.
+
+    Planes are found with RANSAC and must be within `max_tilt_deg` of the camera's own up (so walls don't count)
+    and below the camera (so ceilings don't count). Returns None when no such plane covers enough of the photo;
+    callers then assume the camera is level.
     """
     h, w = depth_m.shape
-    core = _erode(mask, 3)
+    step = max(1, int(math.sqrt(h * w / 10000)))
+    vs, us = np.mgrid[0:h:step, 0:w:step]
+    pts = _back_project(depth_m, vs.ravel(), us.ravel(), focal_px)
+    if len(pts) < 200:
+        return None
+    rng = np.random.default_rng(seed)
+    cos_max = math.cos(math.radians(max_tilt_deg))
+    tol = 0.01 + 0.02 * pts[:, 2]  # depth error grows with distance
+    # Candidates are scored on a subset (fast); the winner's inliers are then taken from every point.
+    sub = rng.choice(len(pts), min(len(pts), 3000), replace=False)
+    sub_pts, sub_tol = pts[sub], tol[sub]
+    best_score, best = 0, None
+    for _ in range(iterations):
+        a, b, c = sub_pts[rng.choice(len(sub_pts), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        norm = np.linalg.norm(n)
+        if norm < 1e-9:
+            continue
+        n /= norm
+        if n @ CAMERA_UP < 0:
+            n = -n
+        if n @ CAMERA_UP < cos_max or n @ a >= 0:  # too steep, or the camera is below it (a ceiling)
+            continue
+        score = int((np.abs((sub_pts - a) @ n) < sub_tol).sum())
+        if score > best_score:
+            best_score, best = score, (a, n)
+    if best is None or best_score < 0.08 * len(sub_pts):
+        return None
+    a, n = best
+    plane = pts[np.abs((pts - a) @ n) < tol]
+    _, _, vt = np.linalg.svd(plane - plane.mean(axis=0), full_matrices=False)
+    n = vt[2]
+    n = n if n @ CAMERA_UP >= 0 else -n
+    return n if n @ CAMERA_UP >= cos_max else None
+
+
+def object_box(
+    depth_m: np.ndarray, mask: np.ndarray, focal_px: float, up: np.ndarray | None = None, max_points: int = 5000
+) -> Box3D | None:
+    """Upright 3D box of a masked object: back-project the mask, measure height along "up", and fit the
+    smallest rectangle around the horizontal footprint.
+
+    The footprint rectangle follows the object's own sides, so a table or bus seen from its corner measures its
+    real length instead of its foreshortened 2D width. The mask is eroded first so edge pixels that pick up
+    background depth don't stretch the box, and every extent is a 2nd-98th percentile span. Pass z-depth.
+    """
+    bbox = mask_bbox(mask)
+    if bbox is None:
+        return None
+    y0, x0 = max(0, bbox.y0 - 1), max(0, bbox.x0 - 1)  # erode only the object's neighborhood
+    crop = mask[y0 : bbox.y1 + 1, x0 : bbox.x1 + 1].astype(bool)
+    erode_px = 3
+    core = _erode(crop, erode_px)
     if core.sum() < 50:
-        core = mask.astype(bool)
+        core, erode_px = crop, 0
     vs, us = np.nonzero(core)
     if vs.size < 20:
         return None
     step = max(1, vs.size // max_points)
-    vs, us = vs[::step], us[::step]
-    z = depth_m[vs, us].astype(np.float64)
-    ok = np.isfinite(z) & (z > 0)
-    if ok.sum() < 20:
+    pts = _back_project(depth_m, vs[::step] + y0, us[::step] + x0, focal_px)
+    if len(pts) < 20:
         return None
-    z, us = z[ok], us[ok]
-    x = (us + 0.5 - w / 2) * z / focal_px
-    pts = np.stack([x, z], axis=1)
+
+    # Put back what erosion (erode_px on each side) and the 2-98 trim (4% of a span) took off.
+    z_med = float(np.median(pts[:, 2]))
+    pad = 2 * erode_px * z_med / focal_px
+
+    def restore(span: float) -> float:
+        return span / 0.96 + pad
+
+    up_from_scene = up is not None
+    u = np.asarray(up if up is not None else CAMERA_UP, dtype=np.float64)
+    u /= np.linalg.norm(u)
+    e1 = np.array([0.0, 0.0, 1.0]) - u[2] * u  # camera forward, flattened onto the ground
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(u, e1)
+
     pts -= np.median(pts, axis=0)
-    _, _, vt = np.linalg.svd(pts, full_matrices=False)
-    lo, hi = np.percentile(pts @ vt[0], [2, 98])
-    return float(hi - lo)
+    lo, hi = np.percentile(pts @ u, [2, 98])
+    height = restore(float(hi - lo))
+
+    ground = np.stack([pts @ e1, pts @ e2], axis=1)
+
+    def sides(degrees: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        rad = np.radians(degrees)
+        dirs = np.stack([np.cos(rad), np.sin(rad)])
+        lo_hi = np.percentile(np.concatenate([ground @ dirs, ground @ np.stack([-dirs[1], dirs[0]])], 1), [2, 98], 0)
+        span = lo_hi[1] - lo_hi[0]
+        return span[: len(degrees)], span[len(degrees) :]
+
+    # Smallest-area footprint rectangle: every 5 degrees, then every degree around the best.
+    coarse = np.arange(0, 90, 5)
+    sa, sc = sides(coarse)
+    fine = coarse[int(np.argmin(sa * sc))] + np.arange(-4, 5)
+    sa, sc = sides(fine)
+    best = int(np.argmin(sa * sc))
+    side1, side2 = restore(float(sa[best])), restore(float(sc[best]))
+    # Depth noise alone gives a face-on surface some thickness (a few % of the distance); below that floor the
+    # photo says nothing about how deep the object is.
+    shallow = min(side1, side2)
+    depth = shallow if shallow >= max(0.2 * max(side1, side2), 0.08 * z_med) else None
+    return Box3D(max(side1, side2), depth, height, up_from_scene)
 
 
 def touches_edge(box: PixelBox, width: int, height: int, margin: int = 2) -> bool:

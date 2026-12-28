@@ -98,7 +98,7 @@ echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: 
   "spoken_answer": "The person is about five and a half feet tall. It's about nineteen feet away.",
   "distance_meters": 5.79,
   "distance_feet": 19.0,
-  "estimated_dimensions_meters": {"width": 0.6, "height": 1.68},
+  "estimated_dimensions_meters": {"width": 0.6, "height": 1.68, "depth": null},
   "confidence_note": "Single-image metric depth estimate, measured on an object mask from IDEA-Research/grounding-dino-base + facebook/sam2.1-hiera-small. Field of view 72 deg assumed (calibrated default; no fov_deg sent).",
   "measured": "detection",
   "bbox": [420, 158, 464, 294],
@@ -120,7 +120,7 @@ echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: 
   - `center`: the plain center box, used when nothing else applies, including when the named object wasn't found
 - **`bbox`** is the measured region, `[x0, y0, x1, y1]` in the uploaded image's pixels. For an outlined object it's the tight box around the outline. The app can draw it.
 - **`pipeline.fov_deg` / `fov_source`** give the horizontal field of view used, and whether it came from the request (`request`) or is the calibrated default (`default`). `confidence_note` says the same in words.
-`estimated_dimensions_meters` is `{"width", "height"}` when an ROI or a detection defines the object. With only the center box it is `null`, because the center box says nothing about object size.
+`estimated_dimensions_meters` is `{"width", "height", "depth"}` when an ROI or a detection defines the object. With only the center box it is `null`, because the center box says nothing about object size. `depth` (front to back) is `null` when the photo shows only the object's face; when it is given, it is measured from the visible part, so it can come out short.
 
 Errors come back as `{"detail": "..."}`:
 - 400: undecodable image or bad base64
@@ -134,7 +134,11 @@ Errors come back as `{"detail": "..."}`:
 1. Focal length in pixels is `(W/2) / tan(hfov/2)`.
 2. DA3METRIC returns a canonical depth. It is converted with `meters = focal_at_processed_res * output / 300` and then resized back to the full image.
 3. The region is a center box (`NOVA_CENTER_FRACTION` of each axis), the ROI, or the chosen detection's box or mask. Its distance is the median of the valid depths between the 10th and 90th percentiles. A wide spread adds a "rough" caveat.
-4. Size uses the pinhole model: `width_m = box_width_px * distance / focal_px`.
+4. Size starts from the pinhole model: `width_m = box_width_px * distance / focal_px`. For an object with a mask, it is then corrected with an upright 3D box:
+   - "Up" comes from the largest floor or table plane in the depth map, found with RANSAC; walls and ceilings are rejected. With no such plane, the camera is assumed level.
+   - The mask is back-projected to 3D points. Height is their extent along "up". Width and depth are the sides of the smallest rectangle around their footprint on the ground, which follows the object's own sides.
+   - This fixes the two main flat-box errors: an object seen from its corner looks as wide as its diagonal, and one seen from above shows its top as extra height.
+   - Width stays within 0.6-3x the flat width. Height is taken from 3D only when a floor or table was found.
 
 **Calibrating the field of view.** Distance scales directly with the assumed horizontal field of view; size doesn't depend on it. The default, `NOVA_DEFAULT_HFOV_DEG=72`, was calibrated from Ray-Ban Meta (Gen 2) portrait photos (3024×4032) of objects 5–7 ft away, measured with a tape measure. At that value each photo came within about ±10%. The photo metadata says a 13 mm-equivalent lens (about 90°), but the photos are lens-corrected, and the calibrated value also absorbs the depth model's own bias, so use the calibrated value. The calibrated angle spans the photo's short side, so a landscape photo from the same camera automatically gets the matching wider horizontal FOV.
 

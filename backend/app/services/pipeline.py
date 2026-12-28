@@ -111,6 +111,7 @@ class AnalysisPipeline:
         mixed = bool(region and region.spread_ratio > self.settings.high_spread_ratio)
 
         dims: tuple[float, float] | None = None
+        depth_side: float | None = None
         cut_off = False
         if distance_m is not None and chosen.kind != "center":
             size_box = geometry.mask_bbox(chosen.mask) if chosen.mask is not None else chosen.box
@@ -118,11 +119,7 @@ class AnalysisPipeline:
                 dims = geometry.metric_size(size_box, z_region.median_m if z_region else distance_m, focal_px)
                 cut_off = chosen.kind == "detection" and geometry.touches_edge(size_box, width, height)
                 if chosen.mask is not None:
-                    # An object seen at an angle looks shorter than it is; its 3D span corrects that. Capped so
-                    # noisy depth can't more than triple the flat width.
-                    span = geometry.horizontal_extent(depth.depth_m, chosen.mask, focal_px)
-                    if span is not None and dims[0] < span <= 3 * dims[0]:
-                        dims = (span, dims[1])
+                    dims, depth_side = self._measure_3d(depth.depth_m, chosen.mask, focal_px, dims)
 
         phrasing = build_answer(
             distance_m=distance_m,
@@ -147,7 +144,11 @@ class AnalysisPipeline:
             spoken_answer=phrasing.spoken_answer,
             distance_meters=round(distance_m, 2) if distance_m is not None else None,
             distance_feet=round(distance_m * M_TO_FT, 1) if distance_m is not None else None,
-            estimated_dimensions_meters=DimensionsMeters(width=round(dims[0], 2), height=round(dims[1], 2))
+            estimated_dimensions_meters=DimensionsMeters(
+                width=round(dims[0], 2),
+                height=round(dims[1], 2),
+                depth=round(depth_side, 2) if depth_side is not None else None,
+            )
             if dims
             else None,
             confidence_note=self._confidence_note(chosen, hfov, fov_deg is not None, region is not None, mixed),
@@ -161,6 +162,29 @@ class AnalysisPipeline:
                 fov_source="request" if fov_deg is not None else "default",
             ),
         )
+
+    @staticmethod
+    def _measure_3d(
+        depth_m: np.ndarray, mask: np.ndarray, focal_px: float, flat: tuple[float, float]
+    ) -> tuple[tuple[float, float], float | None]:
+        """Correct the flat (pinhole) width and height with the object's upright 3D box.
+
+        A flat width is wrong for an object at an angle: a long object turned away looks short, and a box seen
+        from its corner looks as wide as its diagonal. A flat height is wrong for an object seen from above, which
+        shows its top as extra height. The 3D box follows the object's real sides. Each correction is bounded so
+        noisy depth can't run away: width stays within 0.6-3x the flat width, and height is only taken from 3D
+        when a floor or table showed which way is up. Depth (front to back) is reported when the visible part of
+        the object has any.
+        """
+        box = geometry.object_box(depth_m, mask, focal_px, geometry.estimate_up(depth_m, focal_px))
+        if box is None:
+            return flat, None
+        w, h = flat
+        if 0.6 * w <= box.width <= 3 * w:
+            w = box.width
+        if box.up_from_scene and 0.2 * h <= box.height <= 1.5 * h:
+            h = box.height
+        return (w, h), box.depth
 
     # ------------------------------------------------------------------ question understanding
 
