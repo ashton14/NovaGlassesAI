@@ -65,6 +65,8 @@ class Measured:
     points: np.ndarray | None = None  # 3D points (z-depth), kept for the gap between objects
 
 
+_UNIT_RE = re.compile(r"\b(meters?|metres?|metric|cm|centimet(?:er|re)s?|mm|feet|foot|ft|inch(?:es)?|yards?|"
+                      r"imperial)\b", re.IGNORECASE)
 _PLACE_WORDS = (r"on|in|at|by|near|behind|under|over|above|below|beside|across|inside|outside|next to|against|"
                 r"toward|towards|into|onto|past|along|up|down")
 
@@ -397,7 +399,9 @@ class AnalysisPipeline:
                 # A small model sometimes adds a comparison nobody asked for ("what's the distance to the stop
                 # sign" -> compare_distance). Keep its relation only when the words ask for one.
                 if parsed.relation and extract_relation(prompt) is None:
-                    parsed.relation = None
+                    parsed = replace(parsed, relation=None)
+                if parsed.units and not _UNIT_RE.search(prompt):  # copied from an example, not said
+                    parsed = replace(parsed, units=None)
                 if parsed.relation != "gap" and len(parsed.objects) > 1:
                     # Only a place ("the stop sign across the street", "the cup on the table"), not a target.
                     kept = tuple(o for o in parsed.objects if not _only_a_place(o.name, prompt))

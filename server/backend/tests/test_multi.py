@@ -197,7 +197,7 @@ def test_parsed_intent_overrides_the_prompt_words():
     # "short" would read as a height question; the parser knows it's filler.
     parsed = ParsedQuery(None, objects=(ObjectQuery("cat"),), measures=("distance",), units="metric")
     with client(FixedParser(parsed)) as c:
-        body = ask(c, "how far is the cat, short answer")
+        body = ask(c, "how far is the cat in meters, short answer")
     assert body["answer"].startswith("The cat is about 2 meters away.")
 
 
@@ -300,3 +300,15 @@ def test_gap_and_elevation_geometry():
     floor = (np.array([0.0, -1.0, 0.0]), np.array([0.0, 1.5, 2.0]))  # 1.5 m below the camera (y points down)
     shelf = np.array([[0.0, 0.5, 2.0], [0.0, 0.2, 2.0]])
     assert geometry.elevation(shelf, floor) == pytest.approx(1.0, abs=0.01)
+
+
+def test_relation_filed_under_measure_is_recovered():
+    q = parse_reply('{"objects":[{"name":"remote"},{"name":"cat","side":"left"}],"measure":["gap"]}')
+    assert q.relation == "gap" and q.measures == ()
+
+
+def test_units_the_question_never_said_are_ignored():
+    parsed = ParsedQuery(None, objects=(ObjectQuery("cat"),), measures=("distance",), units="metric")
+    with client(FixedParser(parsed)) as c:
+        assert ask(c, "how far is the cat")["answer"].startswith("The cat is about 6.5 feet away.")
+        assert ask(c, "how far is the cat in meters")["answer"].startswith("The cat is about 2 meters away.")

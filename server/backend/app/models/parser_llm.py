@@ -236,9 +236,13 @@ def parse_reply(reply: str) -> ParsedQuery | None:
     measure = data.get("measure") or []
     if isinstance(measure, str):
         measure = [measure]
-    measures = tuple(dict.fromkeys(m.lower() for m in measure if isinstance(m, str) and m.lower() in MEASURES))
+    words = [m.lower() for m in measure if isinstance(m, str)]
+    measures = tuple(dict.fromkeys(m for m in words if m in MEASURES))
     relation = data.get("relation")
     relation = relation if relation in RELATIONS else None
+    if relation is None:  # the model sometimes files the relation under measure: {"measure": ["gap"]}
+        relation = next((m for m in words if m in RELATIONS or m == "apart"), None)
+        relation = "gap" if relation == "apart" else relation
     units = data.get("units")
     units = units if units in ("metric", "imperial") else None
     side = _side(data.get("side")) if not deduped else None
