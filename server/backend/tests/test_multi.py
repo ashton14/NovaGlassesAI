@@ -320,3 +320,10 @@ def test_objects_not_in_the_question_are_dropped():
     with client(FixedParser(parsed)) as c:
         body = ask(c, "How far is the cat?")
     assert body["answer"].startswith("The cat is about") and "couldn't find" not in body["answer"]
+
+
+def test_asked_says_what_the_answer_leads_with():
+    with client() as c:
+        assert ask(c, "how tall are both cats")["asked"] == ["height"]
+        assert ask(c, "how far is the cat and how wide is it")["asked"] == ["distance", "width"]
+        assert ask(c, "what's that")["asked"] == ["distance"]

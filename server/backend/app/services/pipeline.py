@@ -284,6 +284,7 @@ class AnalysisPipeline:
                 )
                 for m in measured
             ],
+            asked=intents or ["distance"],
             relation=relation if several else None,
             gap_meters=_round(gap_m, 2),
             depth_scale=round(depth_scale, 3) if depth_scale is not None else None,

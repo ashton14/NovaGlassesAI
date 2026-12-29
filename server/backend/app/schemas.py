@@ -51,6 +51,11 @@ class AnalyzeResponse(BaseModel):
     objects: list[ObjectMeasurement] = Field(
         default_factory=list, description="Every measured object, in the order asked (first = the top-level fields)."
     )
+    asked: list[str] = Field(
+        default_factory=list,
+        description='What the question asked for, in order: "distance" | "height" | "width" | "length" | "size" | '
+        '"elevation". The answer leads with the first. Never empty: a question that names nothing is ["distance"].',
+    )
     relation: str | None = None  # "compare_distance" | "compare_size" | "gap" | "fit" when the question asked one
     gap_meters: float | None = None  # closest distance between the first two objects, for "how far apart"
     depth_scale: float | None = None  # factor applied to depth from a standard-size object (1.0 = none)

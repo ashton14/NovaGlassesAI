@@ -120,6 +120,7 @@ echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: 
   - `center`: the plain center box, used when nothing else applies, including when the named object wasn't found
 - **`bbox`** is the measured region, `[x0, y0, x1, y1]` in the uploaded image's pixels. For an outlined object it's the tight box around the outline. The app can draw it.
 - **`objects`** lists every measured object, in the order asked: `label`, `measured`, `distance_meters`, `distance_feet`, `estimated_dimensions_meters`, `elevation_meters` (only for "how high off the floor") and `bbox`. The top-level fields repeat the first one, so single-object clients can ignore the list.
+- **`asked`** is what the question asked for, in order: `distance`, `height`, `width`, `length`, `size` or `elevation`. The answer leads with the first. It is never empty: a question that names nothing gives `["distance"]`.
 - **`relation`** is `compare_distance`, `compare_size`, `gap` or `fit` when the question asked one about several objects; `gap_meters` is the closest distance between the first two for "how far apart".
 - **`depth_scale`** is the factor applied to every measurement because a standard-size object was in view (see below), or `null`.
 - **`pipeline.fov_deg` / `fov_source`** give the horizontal field of view used, and whether it came from the request (`request`) or is the calibrated default (`default`). `confidence_note` says the same in words.
