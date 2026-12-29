@@ -8,7 +8,7 @@
 
 Tunables (environment variables read at deploy time):
     NOVA_MODAL_GPU        GPU types in preference order, default "L4,A10G,T4"
-    NOVA_MODAL_IDLE_SECS  seconds a container stays warm after the last request, default 60
+    NOVA_MODAL_IDLE_SECS  seconds a container stays warm after the last request, default 180 (3 min)
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ import modal
 
 # Comma-separated, in order of preference; Modal falls back down the list when a type has no capacity.
 GPU = [g.strip() for g in os.environ.get("NOVA_MODAL_GPU", "L4,A10G,T4").split(",") if g.strip()]
-IDLE_SECS = int(os.environ.get("NOVA_MODAL_IDLE_SECS", "60"))
+# Each request restarts the timer; after 3 minutes with no requests the GPU container shuts down.
+IDLE_SECS = int(os.environ.get("NOVA_MODAL_IDLE_SECS", "180"))
 CACHE_DIR = "/cache"
 
 image = (

@@ -106,6 +106,60 @@ final class SpeechService: NSObject {
         synthesizer.speak(utterance)
     }
 
+    // MARK: Capture chime
+
+    /// A short two-note "got it" chime, played through the same route as speech
+    /// (the glasses when connected) the moment the photo is captured.
+    func playCaptureChime() {
+        do {
+            try AudioRouting.configureForSpeaking()
+        } catch {
+            print("SpeechService: audio session error: \(error)")
+        }
+        // Off the main actor: creating the first player can block while audio starts up.
+        Task.detached(priority: .userInitiated) {
+            do {
+                let player = try AVAudioPlayer(data: Self.chimeWAV)
+                player.volume = 0.6
+                player.play()
+                // Keep the player alive until it finishes.
+                try? await Task.sleep(for: .seconds(player.duration + 0.1))
+            } catch {
+                print("SpeechService: couldn't play the capture chime: \(error)")
+            }
+        }
+    }
+
+    /// 16-bit mono WAV of two quick rising sine notes (E6 → A6), each with a soft fade
+    /// so they don't click. Generated once in memory; no bundled sound file needed.
+    nonisolated private static let chimeWAV: Data = {
+        let sampleRate = 44_100
+        let notes: [(frequency: Double, seconds: Double)] = [(1318.5, 0.07), (1760.0, 0.11)]
+        var samples: [Int16] = []
+        for note in notes {
+            let count = Int(note.seconds * Double(sampleRate))
+            for i in 0..<count {
+                let t = Double(i) / Double(sampleRate)
+                // 5 ms attack, exponential decay.
+                let envelope = min(1, t / 0.005) * exp(-t / (note.seconds * 0.45))
+                let value = sin(2 * .pi * note.frequency * t) * envelope * 0.8
+                samples.append(Int16(value * Double(Int16.max)))
+            }
+        }
+
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        let byteCount = samples.count * 2
+        data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36 + byteCount))
+        data.append(contentsOf: Array("WAVEfmt ".utf8)); append(UInt32(16))
+        append(UInt16(1)); append(UInt16(1))                       // PCM, mono
+        append(UInt32(sampleRate)); append(UInt32(sampleRate * 2)) // sample rate, byte rate
+        append(UInt16(2)); append(UInt16(16))                      // block align, bits per sample
+        data.append(contentsOf: Array("data".utf8)); append(UInt32(byteCount))
+        for sample in samples { append(sample) }
+        return data
+    }()
+
     /// Speaks and suspends until the utterance finishes (or is stopped).
     /// Used before listening so Nova doesn't transcribe its own voice.
     func speakAndWait(_ text: String) async {

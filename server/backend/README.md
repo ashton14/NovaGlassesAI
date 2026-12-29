@@ -47,13 +47,13 @@ curl -H "Authorization: Bearer <key>" -F image=@photo.jpg https://<your-url>/ana
 
 **What to expect:**
 - **First request after a quiet period:** about 5–10 s while a GPU container starts. Modal restores a memory snapshot taken after the models loaded and warmed up, instead of loading them again. The first cold start after each `modal deploy` takes about 30 s, because that's when the snapshot is taken.
-- **Later requests:** about 1 s. The container stays warm for 1 minute after the last request; each new request restarts that timer.
+- **Later requests:** about 1 s. The container stays warm for 3 minutes after the last request; each new request restarts that timer.
 - **Cost:** roughly $0.80/hr on an L4, billed only while a container is running, so light personal use usually fits inside Modal's free monthly credit. Check current prices on Modal's pricing page.
 - **Logs and usage:** `modal app logs nova-glasses-server`, or the Modal dashboard.
 
 **Tuning:** these environment variables are read at deploy time.
 - `NOVA_MODAL_GPU=T4`: cheaper. If DA3 errors on it, go back to L4.
-- `NOVA_MODAL_IDLE_SECS=300`: keeps the container warm for 5 minutes. Fewer cold starts, but more idle cost.
+- `NOVA_MODAL_IDLE_SECS=60`: keeps the container warm for 1 minute instead of 3. Lower idle cost, but more cold starts.
 
 Redeploy after any code change with `modal deploy modal_app.py`.
 

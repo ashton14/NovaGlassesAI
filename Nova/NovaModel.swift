@@ -323,6 +323,8 @@ final class NovaModel {
                     print("Nova: got \(rawJPEG.count / 1024) KB photo from the glasses")
                 }
             }
+            // Let the user know the picture's taken and they can move their head.
+            speech.playCaptureChime()
             let prepared = try await ImagePreparer.prepareForUpload(
                 rawJPEG,
                 maxLongEdge: maxLongEdge
