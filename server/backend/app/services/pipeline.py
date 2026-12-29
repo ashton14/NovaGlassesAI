@@ -71,6 +71,12 @@ _PLACE_WORDS = (r"on|in|at|by|near|behind|under|over|above|below|beside|across|i
                 r"toward|towards|into|onto|past|along|up|down")
 
 
+def _in_prompt(name: str, prompt: str) -> bool:
+    """True when some word of ``name`` (plural or not) is in the prompt: "plant" for "both plants"."""
+    text = prompt.lower()
+    return any((w[:-1] if len(w) > 3 and w.endswith("s") else w) in text for w in _WORD_RE.findall(name.lower()))
+
+
 def _only_a_place(name: str, prompt: str) -> bool:
     """True when ``name`` turns up in the prompt only right after a location word ("across the street")."""
     text = prompt.lower()
@@ -402,6 +408,14 @@ class AnalysisPipeline:
                     parsed = replace(parsed, relation=None)
                 if parsed.units and not _UNIT_RE.search(prompt):  # copied from an example, not said
                     parsed = replace(parsed, units=None)
+                if len(parsed.objects) > 1:
+                    # Objects must come from the question: a small model sometimes lists other names as objects
+                    # ("remote" -> also "device", "control panel"), which then get reported as not found.
+                    said = tuple(o for o in parsed.objects if _in_prompt(o.name, prompt))
+                    if said and said != parsed.objects:
+                        log.info("dropped objects not in the question: %s",
+                                 [o.name for o in parsed.objects if o not in said])
+                        parsed = replace(parsed, objects=said)
                 if parsed.relation != "gap" and len(parsed.objects) > 1:
                     # Only a place ("the stop sign across the street", "the cup on the table"), not a target.
                     kept = tuple(o for o in parsed.objects if not _only_a_place(o.name, prompt))

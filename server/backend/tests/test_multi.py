@@ -312,3 +312,11 @@ def test_units_the_question_never_said_are_ignored():
     with client(FixedParser(parsed)) as c:
         assert ask(c, "how far is the cat")["answer"].startswith("The cat is about 6.5 feet away.")
         assert ask(c, "how far is the cat in meters")["answer"].startswith("The cat is about 2 meters away.")
+
+
+def test_objects_not_in_the_question_are_dropped():
+    parsed = ParsedQuery(None, objects=(ObjectQuery("cat"), ObjectQuery("device"), ObjectQuery("control panel")),
+                         measures=("distance",))
+    with client(FixedParser(parsed)) as c:
+        body = ask(c, "How far is the cat?")
+    assert body["answer"].startswith("The cat is about") and "couldn't find" not in body["answer"]
