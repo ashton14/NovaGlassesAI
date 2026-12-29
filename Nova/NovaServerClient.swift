@@ -99,6 +99,21 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         }
     }
 
+    /// One measured object; the response's top-level fields repeat the first.
+    struct ObjectMeasurement: Decodable, Sendable {
+        let label: String?
+        let distanceMeters: Double?
+        let estimatedDimensionsMeters: Dimensions?
+        let bbox: [Double]?
+
+        enum CodingKeys: String, CodingKey {
+            case label
+            case distanceMeters = "distance_meters"
+            case estimatedDimensionsMeters = "estimated_dimensions_meters"
+            case bbox
+        }
+    }
+
     struct AnalyzeResponse: Decodable, Sendable {
         let answer: String
         let spokenAnswer: String
@@ -111,6 +126,8 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let bbox: [Double]?
         /// "detection", "roi", "center_object" or "center".
         let measured: String?
+        /// Every measured object, when the question asked about several.
+        let objects: [ObjectMeasurement]
 
         enum CodingKeys: String, CodingKey {
             case answer
@@ -122,6 +139,7 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             case pipeline
             case bbox
             case measured
+            case objects
         }
 
         init(from decoder: any Decoder) throws {
@@ -136,6 +154,7 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             pipeline = try? c.decodeIfPresent(Pipeline.self, forKey: .pipeline)
             bbox = try? c.decodeIfPresent([Double].self, forKey: .bbox)
             measured = try? c.decodeIfPresent(String.self, forKey: .measured)
+            objects = (try? c.decodeIfPresent([ObjectMeasurement].self, forKey: .objects)) ?? []
         }
     }
 
@@ -232,6 +251,17 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         if query.intent == .height || query.intent == .dimensions {
             measurements.sort { ($0.kind == .distance ? 1 : 0) < ($1.kind == .distance ? 1 : 0) }
         }
+        // Several objects: one labeled tile each, for the measurement asked about.
+        if response.objects.count > 1 {
+            measurements = response.objects.compactMap { object in
+                if query.intent == .height, let height = object.estimatedDimensionsMeters?.height {
+                    return SpatialMeasurement(label: object.label, kind: .height, meters: height, confidence: nil)
+                }
+                return object.distanceMeters.map {
+                    SpatialMeasurement(label: object.label, kind: .distance, meters: $0, confidence: nil)
+                }
+            }
+        }
 
         let spoken = response.spokenAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
         return SpatialAnswer(
@@ -240,6 +270,7 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             displayText: response.answer,
             confidenceNote: response.confidenceNote,
             measuredBox: response.bbox.flatMap(Self.rect(fromBBox:)),
+            measuredBoxes: response.objects.compactMap { $0.bbox.flatMap(Self.rect(fromBBox:)) },
             measured: response.measured,
             fovDegreesUsed: response.pipeline?.fovDeg,
             fovSource: response.pipeline?.fovSource

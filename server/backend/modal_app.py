@@ -81,7 +81,7 @@ class Server:
 
         rng = np.random.default_rng(0)
         warm = Image.fromarray(rng.integers(0, 255, (960, 720, 3), dtype=np.uint8))
-        for prompt in ("How far is the chair?", "How big is that?"):
+        for prompt in ("How far is the chair?", "How big is that?", "Is the chair closer than the table?"):
             self.pipeline.run(warm, prompt)
 
     # The label keeps the same URL the function-based version used.

@@ -365,7 +365,7 @@ final class NovaModel {
                 intent: intent,
                 answer: answer,
                 spokenText: sentence,
-                image: UIImage(data: prepared.data).map { ImagePreparer.outlining(answer.measuredBox, on: $0) },
+                image: UIImage(data: prepared.data).map { ImagePreparer.outlining(answer.measuredBoxes.isEmpty ? [answer.measuredBox].compactMap { $0 } : answer.measuredBoxes, on: $0) },
                 date: .now,
                 isPractice: isPracticeRun,
                 elapsed: .now - askedAt
@@ -496,19 +496,23 @@ nonisolated enum ImagePreparer {
         return PreparedImage(data: jpeg, width: Int(target.width), height: Int(target.height))
     }
 
-    /// Draws the server's measured region (pixels of the uploaded photo) on it,
-    /// so the result card shows what was measured.
-    static func outlining(_ box: CGRect?, on image: UIImage) -> UIImage {
+    /// Draws the server's measured regions (pixels of the uploaded photo) on it,
+    /// so the result card shows what was measured. The first is yellow, any others cyan.
+    static func outlining(_ boxes: [CGRect], on image: UIImage) -> UIImage {
         let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
-        guard let box, box.intersects(CGRect(origin: .zero, size: size)) else { return image }
+        let bounds = CGRect(origin: .zero, size: size)
+        let visible = boxes.enumerated().filter { $0.element.intersects(bounds) }
+        guard !visible.isEmpty else { return image }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { context in
-            image.draw(in: CGRect(origin: .zero, size: size))
+            image.draw(in: bounds)
             let line = max(3, min(size.width, size.height) / 150)
-            UIColor.systemYellow.setStroke()
             context.cgContext.setLineWidth(line)
-            context.cgContext.stroke(box.insetBy(dx: line / 2, dy: line / 2))
+            for (index, box) in visible {
+                (index == 0 ? UIColor.systemYellow : UIColor.systemCyan).setStroke()
+                context.cgContext.stroke(box.insetBy(dx: line / 2, dy: line / 2))
+            }
         }
     }
 }

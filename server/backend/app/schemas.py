@@ -24,6 +24,18 @@ class PipelineInfo(BaseModel):
     fov_source: str | None = None  # "request" (the app's fov_deg) or "default" (calibrated default)
 
 
+class ObjectMeasurement(BaseModel):
+    """One measured object. The top-level fields of AnalyzeResponse repeat the first of these."""
+
+    label: str | None = None  # what the answer calls it, e.g. "cat on the left"; null for an unnamed object
+    measured: str  # "detection" | "roi" | "center_object" | "center"
+    distance_meters: float | None
+    distance_feet: float | None
+    estimated_dimensions_meters: DimensionsMeters | None = None
+    elevation_meters: float | None = None  # bottom of the object above the floor, when asked
+    bbox: list[int] | None = None  # [x0, y0, x1, y1] in the uploaded image's pixels
+
+
 class AnalyzeResponse(BaseModel):
     answer: str
     spoken_answer: str
@@ -36,6 +48,12 @@ class AnalyzeResponse(BaseModel):
         None, description="Measured region [x0, y0, x1, y1] in the uploaded image's pixels (tight box for a mask)."
     )
     pipeline: PipelineInfo
+    objects: list[ObjectMeasurement] = Field(
+        default_factory=list, description="Every measured object, in the order asked (first = the top-level fields)."
+    )
+    relation: str | None = None  # "compare_distance" | "compare_size" | "gap" | "fit" when the question asked one
+    gap_meters: float | None = None  # closest distance between the first two objects, for "how far apart"
+    depth_scale: float | None = None  # factor applied to depth from a standard-size object (1.0 = none)
 
 
 class HealthResponse(BaseModel):

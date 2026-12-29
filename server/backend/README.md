@@ -119,6 +119,9 @@ echo "{\"image_base64\": \"$(base64 -w0 photo.jpg)\"}" | curl -H 'Content-Type: 
   - `center_object`: the object at the center of the view
   - `center`: the plain center box, used when nothing else applies, including when the named object wasn't found
 - **`bbox`** is the measured region, `[x0, y0, x1, y1]` in the uploaded image's pixels. For an outlined object it's the tight box around the outline. The app can draw it.
+- **`objects`** lists every measured object, in the order asked: `label`, `measured`, `distance_meters`, `distance_feet`, `estimated_dimensions_meters`, `elevation_meters` (only for "how high off the floor") and `bbox`. The top-level fields repeat the first one, so single-object clients can ignore the list.
+- **`relation`** is `compare_distance`, `compare_size`, `gap` or `fit` when the question asked one about several objects; `gap_meters` is the closest distance between the first two for "how far apart".
+- **`depth_scale`** is the factor applied to every measurement because a standard-size object was in view (see below), or `null`.
 - **`pipeline.fov_deg` / `fov_source`** give the horizontal field of view used, and whether it came from the request (`request`) or is the calibrated default (`default`). `confidence_note` says the same in words.
 `estimated_dimensions_meters` is `{"width", "height", "depth"}` when an ROI or a detection defines the object. With only the center box it is `null`, because the center box says nothing about object size.
 - **`depth`** is front to back. It is measured from the visible part of the object, so it can come out short, and `confidence_note` says so. It is `null` when it couldn't be measured: the photo shows only the object's face, the object is thinner front to back than the depth map's noise, or there was no object mask.
@@ -169,11 +172,13 @@ The Modal deployment turns on two extra models (`NOVA_DETECTORS=grounding_dino`,
 - **Grounding DINO** (`IDEA-Research/grounding-dino-base`) finds objects from a text description.
 - **SAM 2** (`facebook/sam2.1-hiera-small`) outlines the found object, so distance and size come from the object's own pixels, not the background behind it.
 
-**Understanding the question.** On Modal, a small open LLM, **Qwen2.5-1.5B-Instruct**, runs on the same GPU and turns the question into an object name and an optional side (`NOVA_QUERY_PARSER=llm`). It needs no account or API key and costs nothing per question, and it adds about 0.25 s. It handles phrasing the word rules get wrong:
-- "is the water bottle within arm's reach" → `water bottle`
-- "can I fit my couch through that doorway" → `doorway`
+**Understanding the question.** On Modal, a small open LLM, **Qwen2.5-1.5B-Instruct**, runs on the same GPU (`NOVA_QUERY_PARSER=llm`). It needs no account or API key and costs nothing per question. It returns JSON with:
+- **objects**: every thing asked about, each with an optional side, up to 3 other names ("couch" → "sofa") and "all" ("both chairs", "the two cats").
+- **measure**: what's wanted, in order: `distance`, `height`, `width`, `length`, `size` or `elevation` (how high off the floor). This replaces the word rules, so "how far is it, short answer" is no longer read as a height question.
+- **relation**: `compare_distance` ("is the car closer than the tree"), `compare_size` ("which dog is bigger"), `gap` ("how far apart") or `fit` ("will this box fit through the door").
+- **units**: metric or imperial, when said.
 
-If it fails or returns something unusable, the word rules are used instead. Locally the default is `rules`, which loads no model.
+The LLM never writes the answer: the sentences and numbers come from the measurements. Two guards catch its mistakes: a relation is kept only if the question has comparison words, and an object that only appears as a place ("the stop sign across *the street*") is dropped. If its reply fails or is unusable, the word rules are used instead; they also find several objects ("the chair and the table") and relations. Locally the default is `rules`, which loads no model. Depth now runs alongside parsing and detection, which hides most of the LLM's time.
 
 What gets measured, in order:
 1. **An ROI from the app**, tightened to the object inside it by SAM 2.
@@ -181,7 +186,11 @@ What gets measured, in order:
 3. **No object named** ("how big is that?"): SAM 2 outlines whatever is at the center of the view.
 4. **The plain center box**, if none of the above applies.
 
-If the named object isn't found, the answer says so ("I couldn't find a giraffe.") and gives the distance to the center instead.
+If the named object isn't found, each of its other names is tried; if none is found, the answer says so ("I couldn't find a giraffe.") and gives the distance to the center instead. With several objects, the ones found are answered and the rest named as missing. Up to `NOVA_MAX_OBJECTS` (default 4) objects are measured per question; several of the same kind are called "the cat on the left/right" and so on.
+
+**Standard sizes.** A single photo's metric depth is often off by one factor for the whole photo. When a door (2.03 m tall), stop sign (0.76 m wide), soda can or a few other fixed-size things are measured, every distance and size is scaled so that object comes out its standard size (only when the factor is 0.7–1.4, so a cabinet door called "door" is ignored). `depth_scale` and `confidence_note` report it. Turn off with `NOVA_REFERENCE_SCALING=false`.
+
+**Size sanity check.** A size far outside what the object can be (a 2 m mug) adds "That seems too big for a mug, so the depth estimate may be off." The ranges come from a table of common objects. For anything else the LLM is asked for one, and since a 1.5B model's ranges are often wrong, those only go in `confidence_note`. Turn off with `NOVA_PLAUSIBILITY_CHECK=false`.
 
 To stop look-alikes answering to the name (a cat matched as "giraffe"), the detector is also asked about 30 common objects alongside the requested one, and only matches labelled as the requested object are kept. Similar objects can still match: "red chair" matches a red couch.
 

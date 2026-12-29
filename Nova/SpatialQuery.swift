@@ -134,6 +134,8 @@ nonisolated struct SpatialAnswer: Sendable, Equatable {
     var confidenceNote: String? = nil
     /// Region that was measured, in the uploaded photo's pixels.
     var measuredBox: CGRect? = nil
+    /// Every measured object's region, when the question asked about several (first = `measuredBox`).
+    var measuredBoxes: [CGRect] = []
     /// How the region was chosen: "detection", "roi", "center_object" or "center".
     var measured: String? = nil
     /// Horizontal FOV the server used, and whether it was its calibrated

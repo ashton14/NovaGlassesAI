@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     segmenter_model_id: str = "facebook/sam2.1-hiera-small"
     query_parser: str = Field("rules", description="'rules' (word rules) or 'llm' (small local LLM).")
     query_parser_model_id: str = "Qwen/Qwen2.5-1.5B-Instruct"
+    max_objects: int = Field(4, ge=1, description="Most objects measured in one question.")
+    reference_scaling: bool = Field(
+        True, description="Correct the depth scale from objects of a standard size (doors, stop signs) in view."
+    )
+    plausibility_check: bool = Field(
+        True, description="Flag sizes that are far outside what the named object can be (table, else the LLM)."
+    )
     max_center_mask_fraction: float = Field(
         0.5, description="A center-point mask larger than this share of the image is treated as background."
     )

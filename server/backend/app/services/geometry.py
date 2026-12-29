@@ -29,6 +29,10 @@ class PixelBox:
     def height(self) -> int:
         return self.y1 - self.y0
 
+    @property
+    def xyxy(self) -> tuple[int, int, int, int]:
+        return (self.x0, self.y0, self.x1, self.y1)
+
 
 @dataclass(frozen=True)
 class RegionDepth:
@@ -212,6 +216,14 @@ def estimate_up(
     and below the camera (so ceilings don't count). Returns None when no such plane covers enough of the photo;
     callers then assume the camera is level.
     """
+    plane = estimate_ground(depth_m, focal_px, max_tilt_deg, iterations, seed)
+    return plane[0] if plane is not None else None
+
+
+def estimate_ground(
+    depth_m: np.ndarray, focal_px: float, max_tilt_deg: float = 40.0, iterations: int = 200, seed: int = 0
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """The plane behind `estimate_up`: (unit normal pointing up, a point on the plane), or None."""
     h, w = depth_m.shape
     step = max(1, int(math.sqrt(h * w / 10000)))
     vs, us = np.mgrid[0:h:step, 0:w:step]
@@ -246,7 +258,7 @@ def estimate_up(
     _, _, vt = np.linalg.svd(plane - plane.mean(axis=0), full_matrices=False)
     n = vt[2]
     n = n if n @ CAMERA_UP >= 0 else -n
-    return n if n @ CAMERA_UP >= cos_max else None
+    return (n, plane.mean(axis=0)) if n @ CAMERA_UP >= cos_max else None
 
 
 def object_box(
@@ -320,3 +332,49 @@ def object_box(
 def touches_edge(box: PixelBox, width: int, height: int, margin: int = 2) -> bool:
     """True when a box reaches the photo's border, i.e. the object is probably cut off."""
     return box.x0 <= margin or box.y0 <= margin or box.x1 >= width - margin or box.y1 >= height - margin
+
+
+def mask_points(depth_m: np.ndarray, mask: np.ndarray, focal_px: float, max_points: int = 2000,
+                erode_px: int = 3) -> np.ndarray | None:
+    """3D points (camera coordinates, meters) of a masked object, eroded so edge pixels that picked up background
+    depth are left out. Pass z-depth."""
+    bbox = mask_bbox(mask)
+    if bbox is None:
+        return None
+    y0, x0 = max(0, bbox.y0 - 1), max(0, bbox.x0 - 1)
+    crop = mask[y0 : bbox.y1 + 1, x0 : bbox.x1 + 1].astype(bool)
+    core = _erode(crop, erode_px)
+    if core.sum() < 50:
+        core = crop
+    vs, us = np.nonzero(core)
+    if vs.size < 10:
+        return None
+    step = max(1, vs.size // max_points)
+    pts = _back_project(depth_m, vs[::step] + y0, us[::step] + x0, focal_px)
+    return pts if len(pts) >= 10 else None
+
+
+def box_center_point(box: PixelBox, distance_m: float, width: int, height: int, focal_px: float) -> np.ndarray:
+    """The 3D point `distance_m` (straight-line) along the ray through a box's center."""
+    ray = np.array([(box.x0 + box.x1) / 2 - width / 2, (box.y0 + box.y1) / 2 - height / 2, focal_px], float)
+    return ray / np.linalg.norm(ray) * distance_m
+
+
+def gap_between(a: np.ndarray, b: np.ndarray) -> float:
+    """Closest distance between two point clouds, robust to a few stray points: the 2nd percentile of each
+    cloud's nearest-neighbour distances to the other, whichever is smaller."""
+    def nearest(p: np.ndarray, q: np.ndarray) -> np.ndarray:
+        out = np.empty(len(p))
+        for i in range(0, len(p), 512):  # chunks keep the distance matrix small
+            d = np.linalg.norm(p[i : i + 512, None, :] - q[None, :, :], axis=2)
+            out[i : i + 512] = d.min(axis=1)
+        return out
+
+    return float(min(np.percentile(nearest(a, b), 2), np.percentile(nearest(b, a), 2)))
+
+
+def elevation(points: np.ndarray, ground: tuple[np.ndarray, np.ndarray]) -> float:
+    """How high the bottom of an object sits above the ground plane, in meters (0 when it stands on it)."""
+    n, origin = ground
+    heights = (points - origin) @ n
+    return max(0.0, float(np.percentile(heights, 2)))

@@ -12,6 +12,7 @@ from tests.conftest import make_image_bytes, short_side_fov
 CONTRACT_KEYS = {
     "answer", "spoken_answer", "distance_meters", "distance_feet",
     "estimated_dimensions_meters", "confidence_note", "pipeline", "measured", "bbox",
+    "objects", "relation", "gap_meters", "depth_scale",
 }
 
 

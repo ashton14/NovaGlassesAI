@@ -43,10 +43,38 @@ class Detector(Protocol):
     def detect(self, image: Image.Image, query: str) -> list[Detection]: ...
 
 
+MEASURES = ("distance", "height", "width", "length", "size", "elevation")
+RELATIONS = ("compare_distance", "compare_size", "gap", "fit")
+
+
+@dataclass(frozen=True)
+class ObjectQuery:
+    """One object the user asked about."""
+
+    name: str  # e.g. "red chair"
+    side: str | None = None  # "left" | "right" | "top" | "bottom" | None
+    alternates: tuple[str, ...] = ()  # other names a detector may know it by ("sofa" for "couch")
+    all: bool = False  # "both chairs", "all the cups": measure every one found
+
+
 @dataclass
 class ParsedQuery:
+    """What the user asked. ``target``/``side`` mirror the first object, so single-object code can ignore
+    ``objects``. Pass either ``target`` (one object) or ``objects`` (one or more)."""
+
     target: str | None  # object phrase to look for, e.g. "red chair"; None = "that"/"this"/nothing named
     side: str | None = None  # "left" | "right" | "top" | "bottom" | None
+    objects: tuple[ObjectQuery, ...] = ()
+    # Measurements asked for, in order (see MEASURES). Empty = work them out from the prompt's words.
+    measures: tuple[str, ...] = ()
+    relation: str | None = None  # see RELATIONS; None = just measure each object
+    units: str | None = None  # "metric" | "imperial" | None (not said)
+
+    def __post_init__(self) -> None:
+        if self.objects:
+            self.target, self.side = self.objects[0].name, self.objects[0].side
+        elif self.target:
+            self.objects = (ObjectQuery(self.target, self.side),)
 
 
 @runtime_checkable

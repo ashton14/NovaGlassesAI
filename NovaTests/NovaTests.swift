@@ -251,6 +251,26 @@ struct NovaServerClientTests {
         #expect(answer.confidenceNote == c.confidenceNote)
     }
 
+    @Test("Several objects give one labeled tile and one outline each")
+    func decodesSeveralObjects() async throws {
+        StubServer.reset(.init(json: #"""
+        {"answer": "The cat is closer.", "spoken_answer": "The cat is closer.", "distance_meters": 2.0,
+         "bbox": [10, 8, 40, 30], "measured": "detection",
+         "objects": [
+           {"label": "cat", "measured": "detection", "distance_meters": 2.0, "bbox": [10, 8, 40, 30]},
+           {"label": "dog", "measured": "detection", "distance_meters": 3.5, "bbox": [50, 8, 60, 30]}
+         ]}
+        """#))
+        let query = SpatialQuery(imageJPEG: Fixtures.photo(width: 64, height: 48), question: "is the cat closer than the dog",
+                                 intent: .distance, units: .metric, imageWidth: 64, imageHeight: 48)
+
+        let answer = try await Fixtures.client().analyze(query)
+
+        #expect(answer.measurements.map(\.label) == ["cat", "dog"])
+        #expect(answer.measurements.map(\.meters) == [2.0, 3.5])
+        #expect(answer.measuredBoxes == [CGRect(x: 10, y: 8, width: 30, height: 22), CGRect(x: 50, y: 8, width: 10, height: 22)])
+    }
+
     @Test("Older responses without pipeline FOV, bbox or measured still decode")
     func optionalFieldsMayBeMissing() async throws {
         StubServer.reset(.init(json: #"{"answer": "About 2 m.", "spoken_answer": "About two meters.", "bbox": "bad", "pipeline": {"fov_deg": "x"}}"#))

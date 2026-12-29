@@ -518,7 +518,7 @@ private struct MeasurementTiles: View {
         let isSingle = measurements.count == 1
 
         return VStack(alignment: .leading, spacing: 4) {
-            Label(measurement.kind.displayName, systemImage: measurement.kind.systemImage)
+            Label(measurement.label?.capitalized ?? measurement.kind.displayName, systemImage: measurement.kind.systemImage)
                 .font(.caption.weight(.semibold))
                 .textCase(.uppercase)
                 .foregroundStyle(.tint)
