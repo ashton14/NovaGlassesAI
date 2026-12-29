@@ -269,6 +269,96 @@ struct NovaServerClientTests {
         #expect(answer.measurements.map(\.label) == ["cat", "dog"])
         #expect(answer.measurements.map(\.meters) == [2.0, 3.5])
         #expect(answer.measuredBoxes == [CGRect(x: 10, y: 8, width: 30, height: 22), CGRect(x: 50, y: 8, width: 10, height: 22)])
+        #expect(answer.measuredRegions.map(\.label) == ["cat", "dog"])
+        #expect(MeasurementSpeaker.listSummary(for: answer, units: .metric) == "Cat 2 m · Dog 3.5 m")
+    }
+
+    /// Runs one multi-object response through the client (metric, distance intent).
+    private func analyzeMulti(_ json: String, intent: QueryIntent = .distance) async throws -> SpatialAnswer {
+        StubServer.reset(.init(json: json))
+        let query = SpatialQuery(imageJPEG: Fixtures.photo(width: 64, height: 48), question: "question",
+                                 intent: intent, units: .metric, imageWidth: 64, imageHeight: 48)
+        return try await Fixtures.client().analyze(query)
+    }
+
+    @Test("“How far apart” adds an Apart tile from gap_meters")
+    func gapRelation() async throws {
+        let answer = try await analyzeMulti(#"""
+        {"answer": "The couch and the table are about 90 cm apart.", "spoken_answer": "About ninety centimeters apart.",
+         "distance_meters": 2.1, "relation": "gap", "gap_meters": 0.9,
+         "objects": [
+           {"label": "couch", "measured": "detection", "distance_meters": 2.1},
+           {"label": "table", "measured": "detection", "distance_meters": 3.0}
+         ]}
+        """#)
+
+        #expect(answer.relation == "gap")
+        #expect(answer.gapMeters == 0.9)
+        #expect(answer.measurements.map(\.kind) == [.distance, .distance, .gap])
+        #expect(answer.measurements.last?.label == nil)
+        #expect(MeasurementSpeaker.listSummary(for: answer, units: .metric) == "Couch 2.1 m · Table 3 m · 90 cm apart")
+        #expect(answer.spokenText == "About ninety centimeters apart.")
+    }
+
+    @Test("Size comparisons show width and height per object, whatever the app guessed")
+    func compareSize() async throws {
+        // The app's keyword guess says "distance"; the server's relation wins.
+        let answer = try await analyzeMulti(#"""
+        {"answer": "The table is bigger.", "spoken_answer": "The table is bigger.", "distance_meters": 2.0, "relation": "compare_size",
+         "objects": [
+           {"label": "chair", "measured": "detection", "distance_meters": 2.0, "estimated_dimensions_meters": {"width": 0.5, "height": 0.9}},
+           {"label": "table", "measured": "detection", "distance_meters": 3.0, "estimated_dimensions_meters": {"width": 1.4, "height": 0.75, "depth": null}}
+         ]}
+        """#, intent: .distance)
+
+        #expect(answer.measurements.map(\.kind) == [.width, .height, .width, .height])
+        #expect(answer.measurements.map(\.label) == ["chair", "chair", "table", "table"])
+        #expect(MeasurementSpeaker.listSummary(for: answer, units: .metric) == "Chair 50 cm × 90 cm · Table 1.4 m × 75 cm")
+    }
+
+    @Test("“How high off the floor” leads with an Off the floor tile")
+    func elevation() async throws {
+        let answer = try await analyzeMulti(#"""
+        {"answer": "The shelf is about 1.2 m off the floor.", "spoken_answer": "About one point two meters off the floor.",
+         "distance_meters": 2.5, "estimated_dimensions_meters": {"width": 0.8, "height": 0.3},
+         "objects": [{"label": "shelf", "measured": "detection", "distance_meters": 2.5,
+                      "estimated_dimensions_meters": {"width": 0.8, "height": 0.3}, "elevation_meters": 1.2}]}
+        """#)
+
+        #expect(answer.measurements.first?.kind == .elevation)
+        #expect(answer.measurements.first?.meters == 1.2)
+        #expect(answer.measurements.first?.label == nil, "A single object keeps plain tiles")
+        #expect(MeasurementSpeaker.listSummary(for: answer, units: .metric) == "1.2 m off the floor")
+    }
+
+    @Test("Several shelves: each gets its off-the-floor height")
+    func elevationSeveral() async throws {
+        let answer = try await analyzeMulti(#"""
+        {"answer": "a", "spoken_answer": "b", "distance_meters": 2.5,
+         "objects": [
+           {"label": "top shelf", "measured": "detection", "distance_meters": 2.5, "elevation_meters": 1.6},
+           {"label": "bottom shelf", "measured": "detection", "distance_meters": 2.4, "elevation_meters": 0.4}
+         ]}
+        """#)
+
+        #expect(answer.measurements.map(\.kind) == [.elevation, .elevation])
+        #expect(MeasurementSpeaker.listSummary(for: answer, units: .metric) == "Top shelf 1.6 m off the floor · Bottom shelf 40 cm off the floor")
+    }
+
+    @Test("depth_scale is kept; one malformed object field doesn't drop the others")
+    func depthScaleAndLenientObjects() async throws {
+        let answer = try await analyzeMulti(#"""
+        {"answer": "a", "spoken_answer": "b", "distance_meters": 3.0, "depth_scale": 0.92, "relation": "compare_distance",
+         "objects": [
+           {"label": "door", "measured": "detection", "distance_meters": 3.0, "bbox": "bad"},
+           {"label": "chair", "measured": "detection", "distance_meters": 2.0, "bbox": [1, 2, 11, 22]}
+         ]}
+        """#)
+
+        #expect(answer.depthScale == 0.92)
+        #expect(answer.relation == "compare_distance")
+        #expect(answer.measurements.map(\.label) == ["door", "chair"])
+        #expect(answer.measuredRegions == [MeasuredRegion(box: CGRect(x: 1, y: 2, width: 10, height: 20), label: "chair")])
     }
 
     @Test("Older responses without pipeline FOV, bbox or measured still decode")
@@ -282,6 +372,11 @@ struct NovaServerClientTests {
         #expect(answer.spokenText == "About two meters.")
         #expect(answer.measuredBox == nil)
         #expect(answer.fovSource == nil)
+        // No multi-object fields on old servers.
+        #expect(answer.measuredRegions.isEmpty)
+        #expect(answer.relation == nil)
+        #expect(answer.gapMeters == nil)
+        #expect(answer.depthScale == nil)
     }
 
     @Test("fov_deg is sent as a plain number string when given")

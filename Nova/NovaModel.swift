@@ -365,7 +365,12 @@ final class NovaModel {
                 intent: intent,
                 answer: answer,
                 spokenText: sentence,
-                image: UIImage(data: prepared.data).map { ImagePreparer.outlining(answer.measuredBoxes.isEmpty ? [answer.measuredBox].compactMap { $0 } : answer.measuredBoxes, on: $0) },
+                image: UIImage(data: prepared.data).map { ImagePreparer.outlining(
+                    answer.measuredRegions.isEmpty
+                        ? [answer.measuredBox].compactMap { $0 }.map { MeasuredRegion(box: $0, label: nil) }
+                        : answer.measuredRegions,
+                    on: $0
+                ) },
                 date: .now,
                 isPractice: isPracticeRun,
                 elapsed: .now - askedAt
@@ -498,21 +503,46 @@ nonisolated enum ImagePreparer {
 
     /// Draws the server's measured regions (pixels of the uploaded photo) on it,
     /// so the result card shows what was measured. The first is yellow, any others cyan.
-    static func outlining(_ boxes: [CGRect], on image: UIImage) -> UIImage {
+    /// With several objects, each gets its label in a small tag on its outline.
+    static func outlining(_ regions: [MeasuredRegion], on image: UIImage) -> UIImage {
         let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
         let bounds = CGRect(origin: .zero, size: size)
-        let visible = boxes.enumerated().filter { $0.element.intersects(bounds) }
+        let visible = regions.enumerated().filter { $0.element.box.intersects(bounds) }
         guard !visible.isEmpty else { return image }
+        let showsLabels = regions.count > 1
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { context in
             image.draw(in: bounds)
             let line = max(3, min(size.width, size.height) / 150)
             context.cgContext.setLineWidth(line)
-            for (index, box) in visible {
-                (index == 0 ? UIColor.systemYellow : UIColor.systemCyan).setStroke()
-                context.cgContext.stroke(box.insetBy(dx: line / 2, dy: line / 2))
+            for (index, region) in visible {
+                let color = index == 0 ? UIColor.systemYellow : UIColor.systemCyan
+                color.setStroke()
+                context.cgContext.stroke(region.box.insetBy(dx: line / 2, dy: line / 2))
+                if showsLabels, let label = region.label, !label.isEmpty {
+                    drawTag(label, color: color, above: region.box.intersection(bounds), in: bounds, line: line)
+                }
             }
         }
+    }
+
+    /// A filled tag with dark text, just above the box (or inside its top if there's no room).
+    private static func drawTag(_ text: String, color: UIColor, above box: CGRect, in bounds: CGRect, line: CGFloat) {
+        let fontSize = max(14, min(bounds.width, bounds.height) / 26)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .foregroundColor: UIColor.black,
+        ]
+        let string = NSAttributedString(string: text, attributes: attributes)
+        let padding = fontSize * 0.3
+        let textSize = string.size()
+        var tag = CGRect(x: box.minX, y: box.minY - textSize.height - padding * 2,
+                         width: min(textSize.width + padding * 2, bounds.width), height: textSize.height + padding * 2)
+        if tag.minY < bounds.minY { tag.origin.y = box.minY + line }
+        tag.origin.x = min(max(tag.minX, bounds.minX), bounds.maxX - tag.width)
+        color.setFill()
+        UIBezierPath(roundedRect: tag, cornerRadius: padding).fill()
+        string.draw(with: tag.insetBy(dx: padding, dy: padding), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], context: nil)
     }
 }

@@ -80,6 +80,10 @@ nonisolated enum QueryText {
 
 nonisolated enum MeasurementKind: String, Codable, Sendable {
     case distance, height, width, depth, length
+    /// How high the bottom of an object is above the floor.
+    case elevation
+    /// Closest distance between two objects ("how far apart").
+    case gap
 
     /// Label shown next to the number, e.g. "Distance".
     var displayName: String {
@@ -89,6 +93,8 @@ nonisolated enum MeasurementKind: String, Codable, Sendable {
         case .width: "Width"
         case .depth: "Depth"
         case .length: "Length"
+        case .elevation: "Off the floor"
+        case .gap: "Apart"
         }
     }
 
@@ -100,6 +106,8 @@ nonisolated enum MeasurementKind: String, Codable, Sendable {
         case .width: "wide"
         case .depth: "deep"
         case .length: "long"
+        case .elevation: "off the floor"
+        case .gap: "apart"
         }
     }
 
@@ -110,8 +118,18 @@ nonisolated enum MeasurementKind: String, Codable, Sendable {
         case .width: "arrow.left.and.right"
         case .depth: "arrow.up.left.and.arrow.down.right"
         case .length: "ruler"
+        case .elevation: "arrow.up.to.line"
+        case .gap: "arrow.left.and.line.vertical.and.arrow.right"
         }
     }
+}
+
+/// One outlined object on the result photo.
+nonisolated struct MeasuredRegion: Sendable, Equatable {
+    /// In the uploaded photo's pixels.
+    var box: CGRect
+    /// What the answer calls it, e.g. "cat on the left"; `nil` for an unnamed object.
+    var label: String?
 }
 
 nonisolated struct SpatialMeasurement: Sendable, Equatable {
@@ -134,14 +152,22 @@ nonisolated struct SpatialAnswer: Sendable, Equatable {
     var confidenceNote: String? = nil
     /// Region that was measured, in the uploaded photo's pixels.
     var measuredBox: CGRect? = nil
-    /// Every measured object's region, when the question asked about several (first = `measuredBox`).
-    var measuredBoxes: [CGRect] = []
+    /// Every measured object's region and label, in the order asked (first = `measuredBox`).
+    var measuredRegions: [MeasuredRegion] = []
     /// How the region was chosen: "detection", "roi", "center_object" or "center".
     var measured: String? = nil
     /// Horizontal FOV the server used, and whether it was its calibrated
     /// "default" or our "request" value.
     var fovDegreesUsed: Double? = nil
     var fovSource: String? = nil
+    /// What a multi-object question asked: "compare_distance", "compare_size", "gap" or "fit".
+    var relation: String? = nil
+    /// Closest distance between the first two objects (for "how far apart").
+    var gapMeters: Double? = nil
+    /// Set when depth was rescaled using a standard-size object (door, stop sign…).
+    var depthScale: Double? = nil
+
+    var measuredBoxes: [CGRect] { measuredRegions.map(\.box) }
 }
 
 // MARK: - Spoken / display formatting
@@ -204,23 +230,58 @@ nonisolated enum MeasurementSpeaker {
     /// Short headline for the result card, e.g. "12 ft" or "4′ × 2′ × 3′".
     /// Size answers show only W × H (× D); their distance stays in the tiles and text.
     static func headline(for answer: SpatialAnswer, units: MeasurementUnits) -> String? {
-        let hasSize = answer.measurements.contains { $0.kind != .distance }
-        let shown = hasSize ? answer.measurements.filter { $0.kind != .distance } : answer.measurements
+        if let objects = objectSummary(for: answer, units: units) { return objects }
+        let sizeKinds: Set<MeasurementKind> = [.width, .height, .depth, .length]
+        let hasSize = answer.measurements.contains { sizeKinds.contains($0.kind) }
+        let shown = hasSize ? answer.measurements.filter { sizeKinds.contains($0.kind) } : answer.measurements
         guard !shown.isEmpty else { return nil }
         return shown.map { shortLength($0.meters, units: units) }.joined(separator: " × ")
     }
 
     /// Compact labeled summary for lists, e.g. "12 ft away · 5′ 3″ tall".
     static func labeledSummary(for answer: SpatialAnswer, units: MeasurementUnits) -> String? {
+        if let objects = objectSummary(for: answer, units: units) { return objects }
         guard !answer.measurements.isEmpty else { return nil }
         return answer.measurements
             .map { "\(shortLength($0.meters, units: units)) \($0.kind.suffix)" }
             .joined(separator: " · ")
     }
 
-    /// Summary for the Recent list: "W × H" or "W × H × D" for sizes (no distance),
-    /// otherwise the labeled summary ("12 ft away", "6′ tall · 8 ft away").
+    /// Several named objects, one entry each: "Cat 5 ft · Dog 9 ft",
+    /// "Chair 1′ 8″ × 3′ · Table 4′ × 2′ 6″", "Couch 6 ft · Table 8 ft · 3 ft apart".
+    /// `nil` when no measurement carries a label (single-object answers).
+    static func objectSummary(for answer: SpatialAnswer, units: MeasurementUnits) -> String? {
+        let measurements = answer.measurements
+        guard measurements.contains(where: { $0.label != nil }) else { return nil }
+
+        // Consecutive measurements of the same object (e.g. its width and height) form one entry.
+        var groups: [[SpatialMeasurement]] = []
+        for measurement in measurements {
+            if let last = groups.last?.last, last.label != nil, last.label == measurement.label {
+                groups[groups.count - 1].append(measurement)
+            } else {
+                groups.append([measurement])
+            }
+        }
+        return groups.map { group in
+            let values = group.map { shortLength($0.meters, units: units) }.joined(separator: " × ")
+            let first = group[0]
+            guard let label = first.label, !label.isEmpty else { return "\(values) \(first.kind.suffix)" }
+            // Distances read best bare ("Cat 5 ft"); a lone height etc. keeps its word ("Shelf 3′ off the floor").
+            let suffix = group.count == 1 && first.kind != .distance ? " \(first.kind.suffix)" : ""
+            return "\(label.prefix(1).uppercased() + label.dropFirst()) \(values)\(suffix)"
+        }
+        .joined(separator: " · ")
+    }
+
+    /// Summary for the Recent list: several objects as "Cat 5 ft · Dog 9 ft"; sizes as
+    /// "W × H" or "W × H × D" (no distance); otherwise "12 ft away", "6′ tall · 8 ft away".
     static func listSummary(for answer: SpatialAnswer, units: MeasurementUnits) -> String? {
+        if let objects = objectSummary(for: answer, units: units) { return objects }
+        // "How high off the floor…": that's the answer, not the object's size.
+        if let elevation = answer.measurements.first(where: { $0.kind == .elevation }) {
+            return "\(shortLength(elevation.meters, units: units)) \(elevation.kind.suffix)"
+        }
         let isSize = answer.measurements.contains { $0.kind == .width || $0.kind == .depth }
         return isSize ? headline(for: answer, units: units) : labeledSummary(for: answer, units: units)
     }
@@ -252,6 +313,8 @@ nonisolated enum MeasurementSpeaker {
         case .width: return "\(subject) is about \(value) wide."
         case .depth: return "\(subject) is about \(value) deep."
         case .length: return "\(subject) is about \(value) long."
+        case .elevation: return "\(subject) is about \(value) off the floor."
+        case .gap: return "They're about \(value) apart."
         }
     }
 

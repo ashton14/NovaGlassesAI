@@ -450,6 +450,12 @@ private struct ResultCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(result.answer.displayText ?? result.spokenText)
                     .font(.body)
+                if result.answer.depthScale != nil {
+                    // The confidence note below has the details (which object, by how much).
+                    Label("Scale corrected using a standard-size object", systemImage: "ruler")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 if let note = result.answer.confidenceNote, !note.isEmpty {
                     Label(note, systemImage: "info.circle")
                         .font(.footnote)
@@ -505,25 +511,46 @@ private struct MeasurementTiles: View {
     let measurements: [SpatialMeasurement]
     let units: MeasurementUnits
 
+    /// Named objects or 4+ tiles: a two-column grid so long labels stay readable.
+    private var usesGrid: Bool {
+        measurements.count > 3 || (measurements.count > 1 && measurements.contains { $0.label != nil })
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
-            ForEach(Array(measurements.enumerated()), id: \.offset) { _, measurement in
-                tile(for: measurement)
+        if usesGrid {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                tiles
             }
+        } else {
+            HStack(spacing: 10) {
+                tiles
+            }
+        }
+    }
+
+    private var tiles: some View {
+        ForEach(Array(measurements.enumerated()), id: \.offset) { _, measurement in
+            tile(for: measurement)
         }
     }
 
     private func tile(for measurement: SpatialMeasurement) -> some View {
         let value = MeasurementSpeaker.shortLength(measurement.meters, units: units)
         let isSingle = measurements.count == 1
+        let title = measurement.label.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? measurement.kind.displayName
+        // A named tile says what it measured too ("Chair, Width: …") for VoiceOver.
+        let spokenTitle = measurement.label == nil ? title : "\(title), \(measurement.kind.displayName)"
 
         return VStack(alignment: .leading, spacing: 4) {
-            Label(measurement.label?.capitalized ?? measurement.kind.displayName, systemImage: measurement.kind.systemImage)
+            Label(title, systemImage: measurement.kind.systemImage)
                 .font(.caption.weight(.semibold))
                 .textCase(.uppercase)
                 .foregroundStyle(.tint)
-                .lineLimit(1)
+                .lineLimit(measurement.label == nil ? 1 : 2)
                 .minimumScaleFactor(0.7)
+                .fixedSize(horizontal: false, vertical: true)
+            // Numbers line up across a row even when one label wraps.
+            Spacer(minLength: 0)
             Text(value)
                 .font(.system(size: isSingle ? 56 : 30, weight: .bold, design: .rounded))
                 .monospacedDigit()
@@ -531,11 +558,11 @@ private struct MeasurementTiles: View {
                 .lineLimit(1)
                 .contentTransition(.numericText())
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(12)
         .background(.tint.opacity(0.1), in: .rect(cornerRadius: 14))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(measurement.kind.displayName): \(MeasurementSpeaker.spokenLength(measurement.meters, units: units))")
+        .accessibilityLabel("\(spokenTitle): \(MeasurementSpeaker.spokenLength(measurement.meters, units: units))")
     }
 }
 

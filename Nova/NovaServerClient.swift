@@ -104,13 +104,26 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let label: String?
         let distanceMeters: Double?
         let estimatedDimensionsMeters: Dimensions?
+        /// Bottom of the object above the floor, when the question asked.
+        let elevationMeters: Double?
         let bbox: [Double]?
 
         enum CodingKeys: String, CodingKey {
             case label
             case distanceMeters = "distance_meters"
             case estimatedDimensionsMeters = "estimated_dimensions_meters"
+            case elevationMeters = "elevation_meters"
             case bbox
+        }
+
+        // Field by field, so one odd value never drops the whole object.
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            label = (try? c.decodeIfPresent(String.self, forKey: .label))?.trimmingCharacters(in: .whitespaces)
+            distanceMeters = try? c.decodeIfPresent(Double.self, forKey: .distanceMeters)
+            estimatedDimensionsMeters = try? c.decodeIfPresent(Dimensions.self, forKey: .estimatedDimensionsMeters)
+            elevationMeters = try? c.decodeIfPresent(Double.self, forKey: .elevationMeters)
+            bbox = try? c.decodeIfPresent([Double].self, forKey: .bbox)
         }
     }
 
@@ -126,8 +139,14 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let bbox: [Double]?
         /// "detection", "roi", "center_object" or "center".
         let measured: String?
-        /// Every measured object, when the question asked about several.
+        /// Every measured object in the order asked (first = the top-level fields). Empty on old servers.
         let objects: [ObjectMeasurement]
+        /// "compare_distance", "compare_size", "gap" or "fit" — only for multi-object questions.
+        let relation: String?
+        /// Closest distance between the first two objects, for "how far apart".
+        let gapMeters: Double?
+        /// Depth correction factor from a standard-size object (door, stop sign…).
+        let depthScale: Double?
 
         enum CodingKeys: String, CodingKey {
             case answer
@@ -140,6 +159,9 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             case bbox
             case measured
             case objects
+            case relation
+            case gapMeters = "gap_meters"
+            case depthScale = "depth_scale"
         }
 
         init(from decoder: any Decoder) throws {
@@ -155,6 +177,9 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             bbox = try? c.decodeIfPresent([Double].self, forKey: .bbox)
             measured = try? c.decodeIfPresent(String.self, forKey: .measured)
             objects = (try? c.decodeIfPresent([ObjectMeasurement].self, forKey: .objects)) ?? []
+            relation = try? c.decodeIfPresent(String.self, forKey: .relation)
+            gapMeters = try? c.decodeIfPresent(Double.self, forKey: .gapMeters)
+            depthScale = try? c.decodeIfPresent(Double.self, forKey: .depthScale)
         }
     }
 
@@ -231,6 +256,8 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let response = try await analyze(image: query.imageJPEG, prompt: prompt, fovDeg: query.fovDegrees)
         print("Nova server: used fov \(response.pipeline?.fovDeg.map { "\($0)°" } ?? "?") (source: \(response.pipeline?.fovSource ?? "?")), measured \(response.measured ?? "?")")
 
+        print("Nova server: \(response.objects.count) object(s) \(response.objects.map { $0.label ?? "–" }), relation \(response.relation ?? "none"), gap \(response.gapMeters.map { "\($0) m" } ?? "–"), depth scale \(response.depthScale.map { "\($0)" } ?? "–") · \(response.answer)")
+
         var measurements: [SpatialMeasurement] = []
         if let meters = response.distanceMeters ?? response.distanceFeet.map({ $0 * 0.3048 }) {
             measurements.append(SpatialMeasurement(label: nil, kind: .distance, meters: meters, confidence: nil))
@@ -251,16 +278,16 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         if query.intent == .height || query.intent == .dimensions {
             measurements.sort { ($0.kind == .distance ? 1 : 0) < ($1.kind == .distance ? 1 : 0) }
         }
-        // Several objects: one labeled tile each, for the measurement asked about.
+        // "How high off the floor is the shelf?" — the height above the floor leads.
+        if response.objects.count == 1, let elevation = response.objects[0].elevationMeters {
+            measurements.insert(SpatialMeasurement(label: nil, kind: .elevation, meters: elevation, confidence: nil), at: 0)
+        }
+        // Several objects: labeled tiles per object for what the server measured.
         if response.objects.count > 1 {
-            measurements = response.objects.compactMap { object in
-                if query.intent == .height, let height = object.estimatedDimensionsMeters?.height {
-                    return SpatialMeasurement(label: object.label, kind: .height, meters: height, confidence: nil)
-                }
-                return object.distanceMeters.map {
-                    SpatialMeasurement(label: object.label, kind: .distance, meters: $0, confidence: nil)
-                }
-            }
+            measurements = Self.perObjectMeasurements(response.objects, relation: response.relation, intent: query.intent)
+        }
+        if response.relation == "gap", let gap = response.gapMeters {
+            measurements.append(SpatialMeasurement(label: nil, kind: .gap, meters: gap, confidence: nil))
         }
 
         let spoken = response.spokenAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -270,11 +297,45 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             displayText: response.answer,
             confidenceNote: response.confidenceNote,
             measuredBox: response.bbox.flatMap(Self.rect(fromBBox:)),
-            measuredBoxes: response.objects.compactMap { $0.bbox.flatMap(Self.rect(fromBBox:)) },
+            measuredRegions: response.objects.compactMap { object in
+                object.bbox.flatMap(Self.rect(fromBBox:)).map { MeasuredRegion(box: $0, label: object.label) }
+            },
             measured: response.measured,
             fovDegreesUsed: response.pipeline?.fovDeg,
-            fovSource: response.pipeline?.fovSource
+            fovSource: response.pipeline?.fovSource,
+            relation: response.relation,
+            gapMeters: response.gapMeters,
+            depthScale: response.depthScale
         )
+    }
+
+    /// Tiles for a multi-object answer. The server decides what was asked (`relation`,
+    /// and which fields it filled); the app's own keyword guess (`intent`) only breaks
+    /// the tie when the server sends no relation, e.g. "how tall are both chairs".
+    static func perObjectMeasurements(
+        _ objects: [ObjectMeasurement], relation: String?, intent: QueryIntent
+    ) -> [SpatialMeasurement] {
+        let wantsElevation = objects.contains { $0.elevationMeters != nil }
+        let wantsSize = relation == "compare_size" || relation == "fit"
+        let wantsHeight = relation == nil && intent == .height
+
+        return objects.flatMap { object -> [SpatialMeasurement] in
+            func tile(_ kind: MeasurementKind, _ meters: Double?) -> SpatialMeasurement? {
+                meters.map { SpatialMeasurement(label: object.label, kind: kind, meters: $0, confidence: nil) }
+            }
+            let dims = object.estimatedDimensionsMeters
+            let chosen: [SpatialMeasurement] = if wantsElevation {
+                [tile(.elevation, object.elevationMeters)].compactMap { $0 }
+            } else if wantsSize {
+                [tile(.width, dims?.width), tile(.height, dims?.height)].compactMap { $0 }
+            } else if wantsHeight {
+                [tile(.height, dims?.height)].compactMap { $0 }
+            } else {
+                []
+            }
+            // Nothing for the asked measurement: fall back to how far away it is.
+            return chosen.isEmpty ? [tile(.distance, object.distanceMeters)].compactMap { $0 } : chosen
+        }
     }
 
     /// `[x0, y0, x1, y1]` → rect, or `nil` if malformed.
