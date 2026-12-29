@@ -94,8 +94,9 @@ class Server:
 
     @modal.method()
     def check(self, prompt: str = "How big is the remote?", image_url: str = SAMPLE_IMAGE_URL) -> dict:
-        """Run one question through the live (snapshot-restored) server, without the API key:
-        `modal run modal_app.py::Server.check`."""
+        """Run one question through the server's code on the GPU, without the API key:
+        `modal run modal_app.py::Server.check`. This starts a temporary copy of the app in its own
+        container, so it tests the local code; it doesn't touch the deployed app or its warm container."""
         import io
         import urllib.request
 

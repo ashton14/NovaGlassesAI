@@ -57,7 +57,7 @@ curl -H "Authorization: Bearer <key>" -F image=@photo.jpg https://<your-url>/ana
 
 Redeploy after any code change with `modal deploy modal_app.py`.
 
-To check the live server, which is restored from its snapshot, without the API key, run `modal run modal_app.py::Server.check`.
+To check the server's code on the GPU without the API key, run `modal run modal_app.py::Server.check`. It starts a temporary copy of the app in its own container, so it tests your local code, not the deployed app; to check the deployed app, call its `/health` URL.
 To check the model on the GPU without the API key, run `modal run modal_app.py::selftest`. It loads the model and analyzes a sample photo.
 To list any packages Depth Anything 3 needs that are missing from the image, run `modal run modal_app.py::check_install` (CPU only).
 
