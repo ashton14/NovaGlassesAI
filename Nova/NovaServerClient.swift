@@ -147,6 +147,8 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
         let gapMeters: Double?
         /// Depth correction factor from a standard-size object (door, stop sign…).
         let depthScale: Double?
+        /// What the question asked for, in order; the answer leads with the first. Empty on old servers.
+        let asked: [String]
 
         enum CodingKeys: String, CodingKey {
             case answer
@@ -162,6 +164,7 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             case relation
             case gapMeters = "gap_meters"
             case depthScale = "depth_scale"
+            case asked
         }
 
         init(from decoder: any Decoder) throws {
@@ -180,6 +183,7 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             relation = try? c.decodeIfPresent(String.self, forKey: .relation)
             gapMeters = try? c.decodeIfPresent(Double.self, forKey: .gapMeters)
             depthScale = try? c.decodeIfPresent(Double.self, forKey: .depthScale)
+            asked = (try? c.decodeIfPresent([String].self, forKey: .asked)) ?? []
         }
     }
 
@@ -274,17 +278,21 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
                 measurements.append(SpatialMeasurement(label: nil, kind: .depth, meters: depth, confidence: nil))
             }
         }
-        // Lead with what the user asked about.
-        if query.intent == .height || query.intent == .dimensions {
-            measurements.sort { ($0.kind == .distance ? 1 : 0) < ($1.kind == .distance ? 1 : 0) }
-        }
         // "How high off the floor is the shelf?" — the height above the floor leads.
         if response.objects.count == 1, let elevation = response.objects[0].elevationMeters {
             measurements.insert(SpatialMeasurement(label: nil, kind: .elevation, meters: elevation, confidence: nil), at: 0)
         }
+        // Lead with what the user asked about: the server's `asked`, else the app's guess.
+        if !response.asked.isEmpty {
+            measurements = Self.ordered(measurements, by: response.asked)
+        } else if query.intent == .height || query.intent == .dimensions {
+            measurements.sort { ($0.kind == .distance ? 1 : 0) < ($1.kind == .distance ? 1 : 0) }
+        }
         // Several objects: labeled tiles per object for what the server measured.
         if response.objects.count > 1 {
-            measurements = Self.perObjectMeasurements(response.objects, relation: response.relation, intent: query.intent)
+            measurements = Self.perObjectMeasurements(
+                response.objects, relation: response.relation, asked: response.asked, intent: query.intent
+            )
         }
         if response.relation == "gap", let gap = response.gapMeters {
             measurements.append(SpatialMeasurement(label: nil, kind: .gap, meters: gap, confidence: nil))
@@ -305,29 +313,60 @@ nonisolated struct NovaServerClient: SpatialAnalyzing {
             fovSource: response.pipeline?.fovSource,
             relation: response.relation,
             gapMeters: response.gapMeters,
-            depthScale: response.depthScale
+            depthScale: response.depthScale,
+            asked: response.asked
         )
     }
 
-    /// Tiles for a multi-object answer. The server decides what was asked (`relation`,
-    /// and which fields it filled); the app's own keyword guess (`intent`) only breaks
-    /// the tie when the server sends no relation, e.g. "how tall are both chairs".
-    static func perObjectMeasurements(
-        _ objects: [ObjectMeasurement], relation: String?, intent: QueryIntent
-    ) -> [SpatialMeasurement] {
-        let wantsElevation = objects.contains { $0.elevationMeters != nil }
-        let wantsSize = relation == "compare_size" || relation == "fit"
-        let wantsHeight = relation == nil && intent == .height
+    /// Tile kinds for one `asked` entry ("distance", "height", "width", "length", "size", "elevation").
+    static func kinds(forAsked asked: String) -> [MeasurementKind] {
+        switch asked {
+        case "distance": [.distance]
+        case "height": [.height]
+        case "width", "length": [.width, .length]
+        case "size": [.width, .length, .height, .depth]
+        case "elevation": [.elevation]
+        default: []
+        }
+    }
 
-        return objects.flatMap { object -> [SpatialMeasurement] in
+    /// Stable reorder: tiles for `asked[0]` first, then `asked[1]`…, then the rest as they were,
+    /// with an unasked distance last (it's context, not the answer).
+    static func ordered(_ measurements: [SpatialMeasurement], by asked: [String]) -> [SpatialMeasurement] {
+        func rank(_ kind: MeasurementKind) -> Int {
+            asked.firstIndex { kinds(forAsked: $0).contains(kind) } ?? (kind == .distance ? asked.count + 1 : asked.count)
+        }
+        return measurements.enumerated()
+            .sorted { (rank($0.element.kind), $0.offset) < (rank($1.element.kind), $1.offset) }
+            .map(\.element)
+    }
+
+    /// Tiles for a multi-object answer. The server decides what was asked (`relation`,
+    /// then `asked`); the app's own keyword guess (`intent`) is only for older servers
+    /// that send neither, e.g. "how tall are both chairs".
+    static func perObjectMeasurements(
+        _ objects: [ObjectMeasurement], relation: String?, asked: [String] = [], intent: QueryIntent
+    ) -> [SpatialMeasurement] {
+        let lead = asked.first
+        let wantsElevation = lead == "elevation" || (lead == nil && objects.contains { $0.elevationMeters != nil })
+        let wantsSize = relation == "compare_size" || relation == "fit" || lead == "size"
+        let wantsWidth = relation == nil && (lead == "width" || lead == "length")
+        let wantsHeight = relation == nil && (lead == "height" || (lead == nil && intent == .height))
+
+        return objects.enumerated().flatMap { index, object -> [SpatialMeasurement] in
             func tile(_ kind: MeasurementKind, _ meters: Double?) -> SpatialMeasurement? {
                 meters.map { SpatialMeasurement(label: object.label, kind: kind, meters: $0, confidence: nil) }
             }
             let dims = object.estimatedDimensionsMeters
+            // Fit compares the two smallest sides, so the first object's depth matters too.
+            let showsDepth = relation == "fit" ? index == 0 : lead == "size"
             let chosen: [SpatialMeasurement] = if wantsElevation {
                 [tile(.elevation, object.elevationMeters)].compactMap { $0 }
             } else if wantsSize {
-                [tile(.width, dims?.width), tile(.height, dims?.height)].compactMap { $0 }
+                [tile(.width, dims?.width), tile(.height, dims?.height), showsDepth ? tile(.depth, dims?.depth) : nil]
+                    .compactMap { $0 }
+            } else if wantsWidth {
+                [tile(.width, dims?.width)].compactMap { $0 }
             } else if wantsHeight {
                 [tile(.height, dims?.height)].compactMap { $0 }
             } else {

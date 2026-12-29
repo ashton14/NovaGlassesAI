@@ -273,6 +273,74 @@ struct NovaServerClientTests {
         #expect(MeasurementSpeaker.listSummary(for: answer, units: .metric) == "Cat 2 m · Dog 3.5 m")
     }
 
+    @Test("`asked` puts the asked measurement first, whatever the app guessed", arguments: [
+        (["height"], [MeasurementKind.height, .width, .depth, .distance]),
+        (["distance"], [.distance, .width, .height, .depth]),
+        (["size"], [.width, .height, .depth, .distance]),
+        (["distance", "height"], [.distance, .height, .width, .depth]),
+    ])
+    func askedOrdersTiles(asked: [String], kinds: [MeasurementKind]) async throws {
+        let askedJSON = asked.map { "\"\($0)\"" }.joined(separator: ", ")
+        let answer = try await analyzeMulti("""
+        {"answer": "a", "spoken_answer": "a", "distance_meters": 2.0, "asked": [\(askedJSON)],
+         "estimated_dimensions_meters": {"width": 0.5, "height": 0.9, "depth": 0.4}}
+        """, intent: .general)
+
+        #expect(answer.asked == asked)
+        #expect(answer.measurements.map(\.kind) == kinds)
+        // Sizes always read W × H × D, even when height leads.
+        #expect(MeasurementSpeaker.headline(for: answer, units: .metric) == "50 cm × 90 cm × 40 cm")
+    }
+
+    @Test("`asked` maps to the history icon intent; old servers leave it to the app")
+    func askedIntent() {
+        func intent(_ asked: [String]) -> QueryIntent? {
+            SpatialAnswer(spokenText: "", measurements: [], asked: asked).askedIntent
+        }
+        #expect(intent(["distance"]) == .distance)
+        #expect(intent(["height"]) == .height)
+        #expect(intent(["elevation"]) == .height)
+        #expect(intent(["size"]) == .dimensions)
+        #expect(intent(["length", "distance"]) == .dimensions)
+        #expect(intent([]) == nil)
+    }
+
+    @Test("Several objects: `asked` picks the tiles when there's no relation")
+    func askedPicksMultiObjectTiles() async throws {
+        let objects = #"""
+        "objects": [
+          {"label": "chair", "distance_meters": 2.0, "estimated_dimensions_meters": {"width": 0.5, "height": 0.9}},
+          {"label": "table", "distance_meters": 3.0, "estimated_dimensions_meters": {"width": 1.2, "height": 0.75}}
+        ]
+        """#
+        // The app guessed distance, but the server says height was asked.
+        let height = try await analyzeMulti(#"{"answer": "a", "spoken_answer": "a", "asked": ["height"], "# + objects + "}")
+        #expect(height.measurements.map(\.kind) == [.height, .height])
+        #expect(height.measurements.map(\.meters) == [0.9, 0.75])
+
+        let width = try await analyzeMulti(#"{"answer": "a", "spoken_answer": "a", "asked": ["width"], "# + objects + "}",
+                                           intent: .height)
+        #expect(width.measurements.map(\.kind) == [.width, .width])
+
+        let distance = try await analyzeMulti(#"{"answer": "a", "spoken_answer": "a", "asked": ["distance"], "# + objects + "}",
+                                              intent: .height)
+        #expect(distance.measurements.map(\.kind) == [.distance, .distance])
+    }
+
+    @Test("Fit also shows the first object's depth")
+    func fitShowsFirstDepth() async throws {
+        let answer = try await analyzeMulti(#"""
+        {"answer": "It fits.", "spoken_answer": "It fits.", "relation": "fit", "asked": ["size"],
+         "objects": [
+           {"label": "box", "distance_meters": 1.0, "estimated_dimensions_meters": {"width": 0.4, "height": 0.3, "depth": 0.2}},
+           {"label": "shelf", "distance_meters": 1.5, "estimated_dimensions_meters": {"width": 0.8, "height": 0.35, "depth": 0.3}}
+         ]}
+        """#)
+
+        #expect(answer.measurements.map(\.label) == ["box", "box", "box", "shelf", "shelf"])
+        #expect(answer.measurements.map(\.kind) == [.width, .height, .depth, .width, .height])
+    }
+
     /// Runs one multi-object response through the client (metric, distance intent).
     private func analyzeMulti(_ json: String, intent: QueryIntent = .distance) async throws -> SpatialAnswer {
         StubServer.reset(.init(json: json))

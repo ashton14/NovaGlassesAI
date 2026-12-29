@@ -359,10 +359,12 @@ final class NovaModel {
             ))
 
             let answeredAt = ContinuousClock.now
-            let sentence = MeasurementSpeaker.sentence(for: answer, intent: intent, units: units)
+            // Trust the server's reading of the question; the keyword guess is for older servers.
+            let answeredIntent = answer.askedIntent ?? intent
+            let sentence = MeasurementSpeaker.sentence(for: answer, intent: answeredIntent, units: units)
             let result = NovaResult(
                 question: cleaned,
-                intent: intent,
+                intent: answeredIntent,
                 answer: answer,
                 spokenText: sentence,
                 image: UIImage(data: prepared.data).map { ImagePreparer.outlining(

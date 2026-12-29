@@ -166,8 +166,22 @@ nonisolated struct SpatialAnswer: Sendable, Equatable {
     var gapMeters: Double? = nil
     /// Set when depth was rescaled using a standard-size object (door, stop sign…).
     var depthScale: Double? = nil
+    /// What the server says the question asked for, in order ("distance", "height",
+    /// "width", "length", "size", "elevation"). Empty for older servers.
+    var asked: [String] = []
 
     var measuredBoxes: [CGRect] { measuredRegions.map(\.box) }
+
+    /// The server's reading of the question as the app's intent (for icons);
+    /// `nil` for older servers, which then fall back to the app's keyword guess.
+    var askedIntent: QueryIntent? {
+        switch asked.first {
+        case "distance": .distance
+        case "height", "elevation": .height
+        case "width", "length", "size": .dimensions
+        default: nil
+        }
+    }
 }
 
 // MARK: - Spoken / display formatting
@@ -233,7 +247,12 @@ nonisolated enum MeasurementSpeaker {
         if let objects = objectSummary(for: answer, units: units) { return objects }
         let sizeKinds: Set<MeasurementKind> = [.width, .height, .depth, .length]
         let hasSize = answer.measurements.contains { sizeKinds.contains($0.kind) }
-        let shown = hasSize ? answer.measurements.filter { sizeKinds.contains($0.kind) } : answer.measurements
+        // Sizes always read W × H × D, even when the tiles lead with the height.
+        let sizeOrder: [MeasurementKind] = [.width, .length, .height, .depth]
+        let shown = hasSize
+            ? answer.measurements.filter { sizeKinds.contains($0.kind) }
+                .sorted { (sizeOrder.firstIndex(of: $0.kind) ?? 0) < (sizeOrder.firstIndex(of: $1.kind) ?? 0) }
+            : answer.measurements
         guard !shown.isEmpty else { return nil }
         return shown.map { shortLength($0.meters, units: units) }.joined(separator: " × ")
     }
