@@ -121,7 +121,9 @@ class GroundingDinoDetector:
         )
         out = []
         for result, threshold in zip(results, thresholds):
-            labels = result.get("text_labels", result.get("labels"))
+            # Newer transformers return names under text_labels and warn when labels is read, so read labels
+            # only on versions that don't have text_labels.
+            labels = result["text_labels"] if "text_labels" in result else result["labels"]
             out.append([
                 ((label.strip() if isinstance(label, str) else ""), float(score), tuple(box))
                 for box, score, label in zip(result["boxes"].tolist(), result["scores"].tolist(), labels)
